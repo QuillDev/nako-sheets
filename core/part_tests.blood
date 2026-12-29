@@ -30,3 +30,18 @@ test "rows without numbers follow the ones above" {
     j.add(0, cells_part(b"<row><c/><c><v>3</v></c></row>", [])?, 0.5)?
     assert j.done().csv(0) == "1,\n2,\n,3\n"
 }
+
+test "a workbook's formulas stay live, whole or copied, and keep saved values until something changes" {
+    let j = Join.new(["One", "Two"])
+    j.add(0, cells_part(b"<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"shared\" ref=\"B1:B3\" si=\"0\">A1*10</f><v>10</v></c><c r=\"C1\"><f>SUM(A$1:A1)</f><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\"><f t=\"shared\" si=\"0\"/><v>20</v></c><c r=\"C2\"><f>SUM(A$1:A2)</f><v>3</v></c></row>", [])?.sent(), 0.5)?
+    j.add(0, cells_part(b"<row r=\"3\"><c r=\"A3\"><v>3</v></c><c r=\"B3\"><f t=\"shared\" si=\"0\"/><v>30</v></c><c r=\"C3\"><f>SUM(A$1:A3)</f><v>6</v></c></row>", [])?.sent(), 0.5)?
+    j.add(1, cells_part(b"<row r=\"1\"><c r=\"A1\"><f>IF(SUM(One!B1:B3)&gt;0,_xlfn.CONCAT(\"t\",One!C3),0)</f><v>99</v></c><c r=\"B1\"><f>SomeName*2</f><v>7</v></c></row>", [])?.sent(), 1.0)?
+    let m = j.model()
+    assert m.text(0, 1, 1) == "=A2*10" && m.text(0, 2, 1) == "=A3*10" && m.text(0, 2, 2) == "=SUM(A$$1:A3)"
+    assert m.formulas.len() == 4
+    assert m.book.csv(1) == "99,7\n"
+    m.set(0, 0, 0, "5")?
+    m.refresh([Place { sheet: 0, top: 0, left: 0, bottom: 0, right: 0 }])
+    assert m.book.csv(0) == "5,50,5\n2,20,7\n3,30,10\n"
+    assert m.book.csv(1) == "t10,7\n" && m.text(1, 0, 1) == "=SomeName*2"
+}

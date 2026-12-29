@@ -87,7 +87,7 @@ priv fn text_in(b: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// `base` is the first row with something in it, which the sheet being read starts from. `is_known` once a row said its number.
-struct Loading { row: u64 = 0, column: u64 = 0, base: Option<u64> = .None, is_known: bool = false, has_known: bool = false, has_loose: bool = false, dates: Vec<bool> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+struct Loading { row: u64 = 0, column: u64 = 0, base: Option<u64> = .None, is_known: bool = false, has_known: bool = false, has_loose: bool = false, written: Vec<Written> = [], lasts: Map<u64, u64> = Map.new(), dates: Vec<bool> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 priv fn Loading.put(mut l: Loading, mut s: Sheet, kind: u8, value: f64) fails { BadFile } {
     let base = l.base ?? l.row
@@ -164,6 +164,7 @@ priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts:
         l.is_known = true
     }
     if body.is_empty() { return }
+    if body.len() > 3 && body[0] == '<' && body[1] == 'f' && (body[2] == '>' || body[2] == ' ' || body[2] == '/') { formula_in(body, mut l) }
     let (t0, t1) = attribute(tag, b"t")
     let kind: u8 = if t1 == t0 { 'n' } else if t1 - t0 == 1 { tag[t0] } else if tag[t0] == 'i' { 'i' } else { 't' }
     if kind == 'i' {
@@ -326,7 +327,7 @@ priv fn Chore.go(mut c: Chore, b: [u8], dates: Vec<bool>) {
 }
 
 /// Reads a workbook on every core. Each file is unpacked by one, while others read the rows it already has.
-pub fn read_xlsx(b: [u8], went: f32 -> ()) -> Book needs { std.tasks.Tasks } fails { BadFile } {
+pub fn read_xlsx(b: [u8], went: f32 -> ()) -> Model needs { std.tasks.Tasks } fails { BadFile } {
     let files = match directory(b, 0)? { .Files(list) => list.clone(), .From(_) => fail BadFile { why: "The file is damaged" } }
     let o = outline(files, small(b, files, "xl/workbook.xml")?, small(b, files, "xl/_rels/workbook.xml.rels")?, small(b, files, "xl/styles.xml")?)?
     let j = Join.new([s.0.clone() for s in o.sheets])
@@ -377,5 +378,5 @@ pub fn read_xlsx(b: [u8], went: f32 -> ()) -> Book needs { std.tasks.Tasks } fai
         if chores.is_empty() { is_sharing = false }
         went((done.to_f64() / std.num.max(all, 1).to_f64()).to_f32())
     }
-    j.done()
+    j.model()
 }

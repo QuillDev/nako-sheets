@@ -20,6 +20,8 @@ pub enum Msg {
     Save
     Fill
     Sheet(u64)
+    /// Slides the sheet names sideways.
+    Slide(f32)
     Focus
 }
 
@@ -62,6 +64,7 @@ pub struct State {
     pub jobs: Vec<Job> = []
     pub copies: Option<str> = .None
     pub wants_paste: bool = false
+    pub slide: f32 = 0.0
     pub text: ui.TextSizes = ui.TextSizes {}
 }
 
@@ -152,7 +155,9 @@ pub fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> (str, sheets.
 pub fn State.edit(mut s: State, move edit: Edit) {
     if s.is_busy { return }
     s.note = ""
-    if s.rows() < MANY {
+    let all: u64 = 0
+    for one in s.model.book.sheets { all += one.rows }
+    if all < MANY {
         s.note = make(mut s.model, s.sheet, edit, { _ => () })
         if s.widths.is_empty() { s.measure() }
         s.total()
@@ -356,6 +361,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let last = if b.bottom > b.top { b.bottom } else { std.num.max(s.rows(), 1) - 1 }
             if last > b.top { s.edit(.Fill { row: b.top, last, left: b.left, right: b.right }) }
         },
+        .Slide(by) => { s.slide += by },
         .Sheet(i) => if s.apply() { s.show_sheet(i) },
         .Focus => cmds.focus(grid_id()),
     }

@@ -37,7 +37,11 @@ priv fn file_name(path: str) -> str {
 priv fn open(path: str, news: std.sync.Channel<sheets.app.News>) -> sheets.app.News needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let doing = "Opening ${file_name(path)}"
     let _ = news.send(.Went { doing: doing.clone(), share: 0.0 })
-    try { sheets.app.News.Opened { path: path.clone(), model: sheets.core.Model { book: sheets.core.open_file(path, { x => let _ = news.send(.Went { doing: doing.clone(), share: x }) })?, now: today() } } } catch {
+    try {
+        let m = sheets.core.open_file(path, { x => let _ = news.send(.Went { doing: doing.clone(), share: x }) })?
+        m.now = today()
+        sheets.app.News.Opened { path: path.clone(), model: move m }
+    } catch {
         sheets.core.BadFile { why } => sheets.app.News.Failed(why.clone()),
         std.sys.IoError { .. } => sheets.app.News.Failed("Can't open $path"),
     }
@@ -89,6 +93,10 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
             if s.copies is .Some(text) { let _ = sh.clipboard_write(text); s.copies = .None }
             if s.wants_paste { s.wants_paste = false; changed = true; if sh.clipboard_read() is .Some(text) { s.paste(text) } }
             if sh.take_drop() is .Some(list) && !s.is_busy { let paths = nako.native.file_paths(list); if !paths.is_empty() { s.is_busy = true; changed = true; s.jobs.push(.Open(paths[0].clone())) } }
+        }
+        if r.find_slot(ui.app.MAIN) is .Some(slot) && move r.take_slot(slot) is .Some(lw) {
+            defer r.restore_slot(slot, move lw)
+            if s.slide_names(mut lw.session.scene) { lw.session.scene.invalidate() }
         }
         for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
         while news.try_recv() is .Ok(n) {

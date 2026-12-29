@@ -48,6 +48,10 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { 
         if p.state.copies is .Some(text) { let _ = sh.clipboard_write(text); p.state.copies = .None }
         if p.state.wants_paste { p.state.wants_paste = false; changed = true; if sh.clipboard_read() is .Some(text) { p.state.paste(text) } }
     }
+    if p.runner.find_slot(ui.app.MAIN) is .Some(slot) && move p.runner.take_slot(slot) is .Some(lw) {
+        defer p.runner.restore_slot(slot, move lw)
+        if p.state.slide_names(mut lw.session.scene) { lw.session.scene.invalidate() }
+    }
     for job in move std.mem.replace(mut p.state.jobs, []) { p.todo.push(move job); p.rests = 3; changed = true }
     // Slow work waits until the window has said it is working.
     if p.rests > 0 { p.rests -= 1 } else if p.work(now) { changed = true; let end = ui.WindowHost.now_ns() + (budget * 1e6).to_u64(); while p.has_more() && ui.WindowHost.now_ns() < end { let _ = p.work(now) } }
@@ -212,7 +216,7 @@ pub fn done(id: u64) {
 fn Page.finish(mut p: Page) needs { ui.WindowHost } {
     let model = match move std.mem.replace(mut p.load, .None) {
         .Csv(reader) => { let r = move reader; r.feed([], true); sheets.core.Model { book: r.book() } },
-        .Parts(own) => { let j = move own; sheets.core.Model { book: j.done() } },
+        .Parts(own) => { let j = move own; j.model() },
         // An empty file is an empty sheet.
         _ => blank(),
     }

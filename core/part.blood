@@ -7,7 +7,7 @@ priv const SHARED: u8 = 6
 /// Rows of one sheet, counted from `base`.
 /// `next` is the row after them. Both count from where the rows above end when `is_below`.
 /// `is_whole` is false when it ends inside a cell.
-pub struct Part { sheet: Sheet = Sheet {}, texts: Texts = Texts {}, base: u64 = 0, next: u64 = 0, is_below: bool = false, pub is_whole: bool = true }
+pub struct Part { sheet: Sheet = Sheet {}, texts: Texts = Texts {}, base: u64 = 0, next: u64 = 0, is_below: bool = false, written: Vec<Written> = [], pub is_whole: bool = true }
 
 /// `mark` is the separator, or 0 for the first part, which finds it.
 pub fn csv_part(b: [u8], mark: u8, is_last: bool) -> Part {
@@ -24,6 +24,7 @@ pub fn cells_part(b: [u8], dates: Vec<bool>) -> Part fails { BadFile } {
     let _ = cells_in(b, 0, mut l, mut p.sheet, mut p.texts)?
     p.base = l.base ?? l.row
     p.next = l.row
+    p.written = std.mem.take(mut l.written)
     if l.has_loose && l.has_known { fail BadFile { why: "Only some rows in this file have numbers" } }
     p.is_below = l.has_loose
     p
@@ -53,7 +54,7 @@ pub fn Part.pack(p: Part, mut out: std.bytes.Bytes) {
     let size = 64 + p.texts.bytes.len() + p.texts.ends.len() * 12
     for c in p.sheet.columns { size += 8 + c.kinds.len() * 9 }
     out.reserve(size)
-    for n in [p.base, p.next, flags, p.sheet.rows, p.texts.bytes.len(), p.texts.ends.len(), p.sheet.columns.len()] { out.push_u64_le(n) }
+    for n in [p.base, p.next, flags, p.sheet.rows, p.texts.bytes.len(), p.texts.ends.len(), p.sheet.columns.len(), p.written.len()] { out.push_u64_le(n) }
     out.push_bytes(p.texts.bytes)
     for n in p.texts.ends { out.push_u64_le(n) }
     for n in p.texts.hashes { out.push_u32_le(n) }
@@ -62,12 +63,16 @@ pub fn Part.pack(p: Part, mut out: std.bytes.Bytes) {
         out.push_bytes(c.kinds)
         for x in c.values { out.push_u64_le(x.to_bits()) }
     }
+    for w in p.written {
+        for n in [w.column, w.first, w.last, if w.shared is .Some(id) { id + 1 } else { 0 }, w.tall, w.wide, w.text.len()] { out.push_u64_le(n) }
+        out.push_str(w.text)
+    }
 }
 
 /// Takes what `pack` made.
 pub fn unpack(b: [u8]) -> Part {
-    let head: Vec<u64> = [std.bytes.load_u64_le(b, i * 8) for i in 0..7]
-    let (at, bytes, count) = (56u64, head[4], head[5])
+    let head: Vec<u64> = [std.bytes.load_u64_le(b, i * 8) for i in 0..8]
+    let (at, bytes, count) = (64u64, head[4], head[5])
     let p = Part { base: head[0], next: head[1], is_below: head[2] & 1 != 0, is_whole: head[2] & 4 != 0 }
     p.sheet.rows = head[3]
     p.texts.bytes = b[at..at + bytes].to_vec()
@@ -87,11 +92,17 @@ pub fn unpack(b: [u8]) -> Part {
         at += n * 8
         p.sheet.columns.push(move c)
     }
+    for _ in 0..head[7] {
+        let n: Vec<u64> = [std.bytes.load_u64_le(b, at + i * 8) for i in 0..7]
+        at += 56
+        p.written.push(Written { column: n[0], first: n[1], last: n[2], shared: if n[3] > 0 { .Some(n[3] - 1) } else { .None }, tall: n[4], wide: n[5], text: std.text.from_utf8_lossy(b[at..at + n[6]]) })
+        at += n[6]
+    }
     p
 }
 
 /// A book growing part by part.
-pub struct Join { pub book: Book = Book {}, shared: Vec<u32> = [], nexts: Vec<u64> = [] }
+pub struct Join { pub book: Book = Book {}, shared: Vec<u32> = [], nexts: Vec<u64> = [], written: Vec<(u64, Written)> = [] }
 
 pub fn Join.new(names: Vec<str>) -> Join { Join { book: Book { sheets: [Sheet { name: name.clone() } for name in names] }, nexts: Vec.filled(names.len(), 0) } }
 pub fn Join.done(mut j: Join) -> Book { std.mem.replace(mut j.book, Book {}) }
@@ -115,6 +126,7 @@ pub fn Join.add(mut j: Join, sheet: u64, p: Part, share: f64) fails { BadFile } 
     j.book.texts.join(p.texts)
     let above: u64 = if p.is_below { j.nexts[sheet] } else { 0 }
     let base = above + p.base
+    for w in p.written { j.written.push((sheet, Written { first: above + w.first, last: above + w.last, ..w.clone() })) }
     while j.book.sheets[sheet].columns.len() < p.sheet.columns.len() { j.book.sheets[sheet].columns.push(Column {}) }
     for k in 0..p.sheet.columns.len() {
         let c = std.mem.replace(mut j.book.sheets[sheet].columns[k], Column {})

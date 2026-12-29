@@ -3,7 +3,7 @@ namespace sheets.core
 priv const FEED: u64 = 4_194_304
 
 /// Reads a workbook, a csv or a tab separated file. `went` hears how much is read, from 0 to 1.
-pub fn open_file(path: str, went: f32 -> ()) -> Book needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile } {
+pub fn open_file(path: str, went: f32 -> ()) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadFile } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer { let _ = try map.close() }
     let b = map.view_of()
@@ -11,7 +11,7 @@ pub fn open_file(path: str, went: f32 -> ()) -> Book needs { std.sys.Fs, std.tas
         return read_xlsx(b, went)?
     }
     let wide = read_csv_wide(b, went)
-    if move wide is .Some(book) { return book }
+    if move wide is .Some(book) { return Model { book: move book } }
     let (r, at) = (CsvReader {}, 0u64)
     while at < b.len() {
         let to = std.num.min(at + FEED, b.len())
@@ -19,5 +19,5 @@ pub fn open_file(path: str, went: f32 -> ()) -> Book needs { std.sys.Fs, std.tas
         at = to
         went((at.to_f64() / b.len().to_f64()).to_f32())
     }
-    r.book()
+    Model { book: r.book() }
 }

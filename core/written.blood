@@ -1,0 +1,70 @@
+/// Formulas as a workbook keeps them.
+namespace sheets.core
+
+/// A formula in one column over the rows `first` to `last`, as it reads at `first`. `shared` is the number of a formula other cells copy, and one with no text of its own copies that. An array covers `tall` by `wide`.
+pub struct Written { column: u64, first: u64, last: u64, text: str, shared: Option<u64> = .None, tall: u64 = 1, wide: u64 = 1 }
+
+/// Adds a formula, as more rows of the one above when that is all it is.
+priv fn add_written(mut all: Vec<Written>, above: Option<u64>, w: Written) -> u64 {
+    if above is .Some(i) && all[i].last + 1 == w.first && all[i].tall * all[i].wide * w.tall * w.wide == 1 {
+        let is_copy = w.text.is_empty() && all[i].text.is_empty() && w.shared == all[i].shared
+        // One that others copy has to stay findable.
+        if is_copy || (w.shared is .None && !w.text.is_empty() && !all[i].text.is_empty() && moved(all[i].text, (w.first - all[i].first).to_i64(), 0) == w.text) { all[i].last = w.last; return i }
+    }
+    all.push(w.clone())
+    all.len() - 1
+}
+
+/// Reads the `<f>` a cell starts with. Its saved value is read apart from it.
+priv fn formula_in(body: [u8], mut l: Loading) {
+    let open = find(body, 0, b">")
+    if open >= body.len() { return }
+    let tag = body[0..open]
+    l.text.clear()
+    if body[open - 1] != '/' { unescape(body[open + 1..find(body, open, b"</f>")], mut l.text) }
+    let own_text = std.text.from_utf8_lossy(l.text.view_of())
+    // Newer functions are saved with a prefix nobody types.
+    if own_text.contains("_xl") { own_text = own_text.replace("_xlfn.", "").replace("_xlws.", "") }
+    let kind = own(tag, b"t")
+    let shared: Option<u64> = if kind == "shared" { (try std.num.parse_u64(own(tag, b"si"))).ok() } else { .None }
+    if own_text.is_empty() && shared is .None { return }
+    let w = Written { column: l.column, first: l.row, last: l.row, text: if own_text.is_empty() { "" } else { "=$own_text" }, shared }
+    if kind == "array" {
+        let ends = own(tag, b"ref").split(":")
+        if ends.len() == 2 {
+            if corner(ends[1]) is .Some(c) {
+                w.tall = std.num.max((c.row ?? l.row) + 1, l.row + 1) - l.row
+                w.wide = std.num.max((c.column ?? l.column) + 1, l.column + 1) - l.column
+            }
+        }
+    }
+    let i = add_written(mut l.written, l.lasts.lookup(l.column), w)
+    l.lasts.insert(l.column, i)
+}
+
+/// The book with its formulas. Cells keep their saved values until something they read changes.
+pub fn Join.model(mut j: Join) -> Model {
+    let sources: Map<(u64, u64), u64> = Map.new()
+    for i in 0..j.written.len() { let (sheet, w) = j.written[i]; if w.shared is .Some(id) && !w.text.is_empty() { sources.insert((sheet, id), i) } }
+    let (all, sheets, lasts): (Vec<Written>, Vec<u64>, Map<(u64, u64), u64>) = ([], [], Map.new())
+    for (sheet, w) in j.written {
+        let own = w.clone()
+        if own.text.is_empty() {
+            let from = sources.lookup((sheet, own.shared ?? 0)) ?? continue
+            let source = j.written[from].1.clone()
+            own.text = moved(source.text, own.first.to_i64() - source.first.to_i64(), own.column.to_i64() - source.column.to_i64())
+        }
+        own.shared = .None
+        let i = add_written(mut all, lasts.lookup((sheet, own.column)), own)
+        lasts.insert((sheet, own.column), i)
+        if i == sheets.len() { sheets.push(sheet) }
+    }
+    let m = Model { book: j.done() }
+    for i in 0..all.len() {
+        let w = all[i].clone()
+        // One that can't be read, such as with a named range, keeps its saved value.
+        let steps = parse(w.text) ?? [Node.Fault("#NAME?")]
+        m.formulas.push(Formula { sheet: sheets[i], column: w.column, row: w.first, first: w.first, last: w.last, text: w.text.clone(), steps, tall: w.tall, wide: w.wide, is_new: false })
+    }
+    m
+}
