@@ -194,9 +194,10 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     let p = nako.ui.Paper<Msg> { text: s.text.clone(), theme: s.theme() }
     let view = nako.ui.spot(0.0, 0.0, w, h)
     let g = nako.ui.Grid<Msg> { key: "cells", view, area: "cells", heads: 1 }
+    let off = nako.ui.Offset { x: s.part_x, y: s.part }
     g.add_column(SIDE_W)
     let end = s.left
-    while end < s.column_room() && g.width() < w { g.add_column(s.width(end)); end += 1 }
+    while end < s.column_room() && g.width() - s.part_x < w { g.add_column(s.width(end)); end += 1 }
     let head: Vec<nako.ui.Cell<Msg>> = [nako.ui.Cell<Msg> {}]
     for _ in s.left..end { head.push(nako.ui.Cell<Msg> {}) }
     g.add_row(HEAD_H, "", move head)
@@ -222,19 +223,19 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     }
     p.open(view)
     p.block(view, nako.ui.PAPER, 0.0)
-    p.grid(g, nako.ui.Offset {}, .None)
+    p.grid(g, off, .None)
     p.open(nako.ui.spot(SIDE_W, 0.0, w - SIDE_W, HEAD_H))
     for j in s.left..end {
-        let at = g.spot(nako.ui.Offset {}, 0, j - s.left + 1)
+        let at = g.spot(off, 0, j - s.left + 1)
         p.write(at, sheets.core.column_name(j), nako.ui.Type { size: 13.0, ink: nako.ui.GREY, align: .Center })
         if s.edge == Option<u64>.Some(j) { p.block(nako.ui.spot(at.x + at.w - 1.5, 0.0, 3.0, HEAD_H), nako.ui.GREY, 1.5) }
     }
     p.open(nako.ui.spot(SIDE_W, HEAD_H, w - SIDE_W, h - HEAD_H))
-    for (i, j, sign, ink) in signs { let at = g.spot(nako.ui.Offset {}, i, j); p.write(nako.ui.spot(at.x + 8.0, at.y, at.w - 8.0, at.h), sign, nako.ui.Type { size: 13.0, ink }) }
+    for (i, j, sign, ink) in signs { let at = g.spot(off, i, j); p.write(nako.ui.spot(at.x + 8.0, at.y, at.w - 8.0, at.h), sign, nako.ui.Type { size: 13.0, ink }) }
     let b = s.block()
     if !s.is_away() { for i in s.top..last { for j in s.left..end {
         if i < b.top || i > b.bottom || j < b.left || j > b.right { continue }
-        let at = g.spot(nako.ui.Offset {}, i - s.top + 1, j - s.left + 1)
+        let at = g.spot(off, i - s.top + 1, j - s.left + 1)
         if i == s.active.row && j == s.active.column { p.outline(at, nako.ui.ACCENT, 2.0) } else { p.shade(at, nako.ui.INK, 0.12) }
     } } }
     // The cells a formula names, while it is typed.
@@ -244,8 +245,8 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
             if a.sheet.is_empty() { if s.is_away() { continue } } else if sheets.core.upper(a.sheet) != sheets.core.upper(s.model.book.sheets[s.sheet].name) { continue }
             if a.bottom < s.top || a.top >= last || a.right < s.left || a.left >= end { continue }
             // An edge out of sight goes a little past the view, which cuts it off.
-            let first = g.spot(nako.ui.Offset {}, std.num.max(a.top, s.top) - s.top + 1, std.num.max(a.left, s.left) - s.left + 1)
-            let far = g.spot(nako.ui.Offset {}, std.num.min(a.bottom, last - 1) - s.top + 1, std.num.min(a.right, end - 1) - s.left + 1)
+            let first = g.spot(off, std.num.max(a.top, s.top) - s.top + 1, std.num.max(a.left, s.left) - s.left + 1)
+            let far = g.spot(off, std.num.min(a.bottom, last - 1) - s.top + 1, std.num.min(a.right, end - 1) - s.left + 1)
             let x = first.x - (if a.left < s.left { 4.0 } else { 0.0 })
             let y = first.y - (if a.top < s.top { 4.0 } else { 0.0 })
             let at = nako.ui.spot(x, y, far.x + far.w + (if a.right >= end { 4.0 } else { 0.0 }) - x, far.y + far.h + (if a.bottom >= last { 4.0 } else { 0.0 }) - y)
@@ -253,9 +254,7 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
             p.outline(at, color, 2.0)
         }
     }
-    let tall = h - HEAD_H - (if s.foot_thumb(w) is .Some(_) { BAR_W } else { 0.0 })
-    let long = std.f32.max(32.0, tall * std.f32.min(1.0, tall / ROW_H / s.row_room().to_f32()))
-    let y = HEAD_H + (tall - long) * std.f32.min(1.0, (s.top.to_f64() / (s.row_room() - 1).to_f64()).to_f32())
+    let (y, long) = s.side_thumb(w, h)
     p.shade_round(nako.ui.spot(w - 10.0, y, 7.0, long), nako.ui.INK, 0.3, 3.5)
     if s.foot_thumb(w) is .Some((x, wide)) { p.shade_round(nako.ui.spot(x, h - 10.0, wide, 7.0), nako.ui.INK, 0.3, 3.5) }
     p
@@ -270,7 +269,7 @@ priv fn input(e: ui.InputEvent) -> ui.Reply<Msg> {
         .Up { .. } => .Send(.Lift),
         .Cancel => .Send(.Lift),
         .Leave => .Send(.Drag(Point { x: -1.0, y: -1.0, ..at })),
-        .Wheel { dx, dy, .. } => .Send(.Wheel { at, dx: if e.mods.shift { dy } else { dx }, dy: if e.mods.shift { 0.0 } else { dy } }),
+        .Wheel { dx, dy, precise } => .Send(.Wheel { at, is_precise: precise, dx: if e.mods.shift { dy } else { dx }, dy: if e.mods.shift { 0.0 } else { dy } }),
         .Key { key, .. } => if !quick && (key is .Char { .. } | .Space | .Escape) { .Pass } else { .Send(.Key { key, mods: e.mods, at }) },
         .Text { text } => if text.is_empty() || text.byte(0) < 32 || quick { .Pass } else { .Send(.Type(text.clone())) },
         _ => .Pass,

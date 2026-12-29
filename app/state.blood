@@ -8,7 +8,9 @@ pub enum Msg {
     Press { at: Point, clicks: u32, extends: bool }
     Drag(Point)
     Lift
-    Wheel { at: Point, dx: f32, dy: f32 }
+    Wheel { at: Point, dx: f32, dy: f32, is_precise: bool }
+    /// Goes on with a scroll, after this many milliseconds.
+    Glide(f32)
     Key { key: ui.KeyIn, mods: ui.Mods, at: Point }
     /// Typing over a cell starts a new value.
     Type(str)
@@ -74,12 +76,15 @@ pub struct State {
     /// The first row and column showing.
     pub top: u64 = 0
     pub left: u64 = 0
-    /// Part of a row a slow wheel has gone.
+    /// How far that row and column are scrolled out of sight.
     pub part: f32 = 0.0
+    pub part_x: f32 = 0.0
+    /// How far there still is to scroll.
+    pub glide: nako.ui.Offset = nako.ui.Offset {}
     pub active: Slot = Slot {}
     pub head: Slot = Slot {}
     pub hold: Hold = .None
-    /// How far into the bottom bar's thumb, or past a column's edge, it is held.
+    /// How far into a bar's thumb, or past a column's edge, it is held.
     pub grip: f32 = 0.0
     /// The column whose right edge the pointer is on.
     pub edge: Option<u64> = .None
@@ -91,6 +96,7 @@ pub struct State {
     pub home: u64 = 0
     pub home_top: u64 = 0
     pub home_left: u64 = 0
+    pub home_part: nako.ui.Offset = nako.ui.Offset {}
     pub pointed: Option<Pointed> = .None
     /// Whether suggestions show, which one is picked, and whether the arrows picked it.
     pub is_hinting: bool = false
@@ -168,6 +174,9 @@ pub fn State.show_sheet(mut s: State, i: u64) {
     s.sheet = i
     s.top = 0
     s.left = 0
+    s.part = 0.0
+    s.part_x = 0.0
+    s.glide = nako.ui.Offset {}
     s.active = Slot {}
     s.head = Slot {}
     s.draft = .None
@@ -182,10 +191,14 @@ pub fn State.is_away(s: State) -> bool { s.draft is .Some(_) && s.sheet != s.hom
 /// Shows a sheet without leaving the formula being typed.
 priv fn State.look_at(mut s: State, i: u64) {
     if i >= s.model.book.sheets.len() || i == s.sheet { return }
-    if s.sheet == s.home { s.home_top = s.top; s.home_left = s.left }
+    if s.sheet == s.home { s.home_top = s.top; s.home_left = s.left; s.home_part = nako.ui.Offset { x: s.part_x, y: s.part } }
     s.sheet = i
     s.top = if i == s.home { s.home_top } else { 0 }
     s.left = if i == s.home { s.home_left } else { 0 }
+    let part = if i == s.home { s.home_part } else { nako.ui.Offset {} }
+    s.part_x = part.x
+    s.part = part.y
+    s.glide = nako.ui.Offset {}
     s.measure()
 }
 
@@ -408,7 +421,8 @@ priv fn State.go_back(mut s: State, is_redo: bool) {
     if s.sheet != at.sheet { s.show_sheet(at.sheet) }
     s.active = Slot { row: at.top, column: at.left }
     s.head = Slot { row: std.num.max(std.num.min(at.bottom, std.num.max(s.rows(), 1) - 1), at.top), column: at.right }
-    if s.active.row < s.top || s.active.column < s.left || s.cell_spot(s.seen.w - BAR_W, s.seen.h - ROW_H) is .None { let to = s.active; s.reveal(to, s.seen) }
+    let (to, seen) = (s.active, s.seen)
+    s.reveal(to, seen)
     s.follow(move left)
     s.total()
 }
@@ -435,6 +449,8 @@ priv fn State.apply(mut s: State) -> bool {
 
 /// Starts typing in the active cell. The field is only there from the next draw.
 priv fn State.begin(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
+    let (to, seen) = (s.active, s.seen)
+    s.reveal(to, seen)
     s.note = ""
     s.head = s.active
     s.home = s.sheet
@@ -447,13 +463,16 @@ priv fn State.begin(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// The field being typed in. A cell scrolled out of sight leaves only the bar.
-priv fn State.edit_id(s: State) -> ui.Id { if s.in_bar || s.is_away() || s.active.row < s.top || s.active.column < s.left { field_id() } else { cell_id() } }
+priv fn State.edit_id(s: State) -> ui.Id { if s.in_bar || s.is_away() || s.is_cut() { field_id() } else { cell_id() } }
+
+/// Whether the active cell is scrolled past the headings, all of it or some.
+priv fn State.is_cut(s: State) -> bool { s.active.row < s.top || (s.active.row == s.top && s.part > 0.0) || s.active.column < s.left || (s.active.column == s.left && s.part_x > 1.0) }
 
 /// Where the active cell is in the grid, unless it is scrolled away.
 pub fn State.cell_spot(s: State, w: f32, h: f32) -> Option<nako.ui.Spot> {
-    if s.is_away() || s.active.row < s.top || s.active.column < s.left { return .None }
-    let y = HEAD_H + (s.active.row - s.top).to_f32() * ROW_H
-    let x = SIDE_W
+    if s.is_away() || s.is_cut() { return .None }
+    let y = HEAD_H + (s.active.row - s.top).to_f32() * ROW_H - s.part
+    let x = SIDE_W - s.part_x
     for j in s.left..s.active.column { x += s.width(j); if x >= w { return .None } }
     if y >= h || x >= w { return .None }
     .Some(nako.ui.spot(x, y, s.width(s.active.column), ROW_H))
@@ -461,61 +480,87 @@ pub fn State.cell_spot(s: State, w: f32, h: f32) -> Option<nako.ui.Spot> {
 
 pub fn State.slot_at(s: State, at: Point) -> Option<Slot> {
     if at.x < SIDE_W || at.y < HEAD_H { return .None }
-    let (x, column) = (SIDE_W, s.left)
+    let (x, column) = (SIDE_W - s.part_x, s.left)
     while column + 1 < s.column_room() && x + s.width(column) <= at.x { x += s.width(column); column += 1 }
-    .Some(Slot { row: std.num.min(s.top + ((at.y - HEAD_H) / ROW_H).to_u64(), s.row_room() - 1), column })
+    .Some(Slot { row: std.num.min(s.top + ((at.y - HEAD_H + s.part) / ROW_H).to_u64(), s.row_room() - 1), column })
+}
+
+priv fn State.before(s: State, column: u64) -> f32 { let x: f32 = 0.0; for j in 0..column { x += s.width(j) }; x }
+/// How far down the sheet is scrolled, and how far it can be.
+pub fn State.down(s: State) -> f64 { s.top.to_f64() * ROW_H.to_f64() + s.part.to_f64() }
+pub fn State.most_down(s: State, h: f32) -> f64 { std.f64.max(0.0, s.row_room().to_f64() * ROW_H.to_f64() - std.f32.max(h - HEAD_H - BAR_W, ROW_H).to_f64()) }
+/// The same sideways.
+pub fn State.across(s: State) -> f32 { s.before(s.left) + s.part_x }
+pub fn State.most_across(s: State, w: f32) -> f32 { std.f32.max(0.0, s.before(s.column_room()) - (w - SIDE_W - BAR_W)) }
+
+/// Scrolls to a place, in whole points so that lines and letters stay sharp.
+priv fn State.go_down(mut s: State, to: f64, h: f32) {
+    let y = std.f64.round(std.f64.max(0.0, std.f64.min(to, s.most_down(h))))
+    s.top = (y / ROW_H.to_f64()).to_u64()
+    s.part = (y - s.top.to_f64() * ROW_H.to_f64()).to_f32()
+}
+priv fn State.go_across(mut s: State, to: f32, w: f32) {
+    let (x, column) = (std.f32.round(std.f32.max(0.0, std.f32.min(to, s.most_across(w)))), 0u64)
+    while column + 1 < s.column_room() && x >= s.width(column) { x -= s.width(column); column += 1 }
+    s.left = column
+    s.part_x = x
+}
+
+pub fn State.is_gliding(s: State) -> bool { let nako.ui.Offset { x, y } = s.glide; std.f32.abs(x) >= 1.0 || std.f32.abs(y) >= 1.0 }
+
+/// Scrolls part of what is left, all of it with a `share` of 1.
+priv fn State.scroll(mut s: State, share: f32) {
+    let nako.ui.Offset { x, y } = s.glide
+    let (dx, dy) = (part_of(x, share), part_of(y, share))
+    if dy != 0.0 { let (from, h) = (s.down(), s.seen.h); s.go_down(from + dy.to_f64(), h); y = if s.down() == from { 0.0 } else { y - dy } }
+    if dx != 0.0 { let (from, w) = (s.across(), s.seen.w); s.go_across(from + dx, w); x = if std.f32.abs(s.across() - from) < 0.5 { 0.0 } else { x - dx } }
+    s.glide = nako.ui.Offset { x, y }
+}
+/// At least one point, until less than that is left.
+priv fn part_of(all: f32, share: f32) -> f32 {
+    if std.f32.abs(all) < 1.0 { return 0.0 }
+    let own = std.f32.trunc(all * share)
+    if own != 0.0 { own } else if all < 0.0 { -1.0 } else { 1.0 }
 }
 
 /// Scrolls until a cell shows.
 priv fn State.reveal(mut s: State, to: Slot, at: Point) {
-    let fit = std.num.max(((at.h - HEAD_H - BAR_W) / ROW_H).to_u64(), 1)
-    if to.row < s.top { s.top = to.row } else if to.row >= s.top + fit { s.top = to.row + 1 - fit }
-    if to.column < s.left { s.left = to.column; return }
-    let room = at.w - SIDE_W - BAR_W
-    while s.left < to.column {
-        let used: f32 = 0.0
-        for j in s.left..=to.column { used += s.width(j) }
-        if used <= room { break }
-        s.left += 1
-    }
+    s.glide = nako.ui.Offset {}
+    let (y, tall) = (to.row.to_f64() * ROW_H.to_f64(), std.f32.max(at.h - HEAD_H - BAR_W, ROW_H).to_f64())
+    if y < s.down() { s.go_down(y, at.h) } else if y + ROW_H.to_f64() > s.down() + tall { s.go_down(y + ROW_H.to_f64() - tall, at.h) }
+    let (x, wide, room) = (s.before(to.column), s.width(to.column), at.w - SIDE_W - BAR_W)
+    if x < s.across() - 1.0 || (wide > room && s.left != to.column) { s.go_across(x, at.w) } else if wide <= room && x + wide > s.across() + room + 1.0 { s.go_across(x + wide - room, at.w) }
 }
 
+/// Where the thumb of the bar at the right starts and how long it is.
+pub fn State.side_thumb(s: State, w: f32, h: f32) -> (f32, f32) {
+    let tall = h - HEAD_H - (if s.foot_thumb(w) is .Some(_) { BAR_W } else { 0.0 })
+    let long = std.f32.max(32.0, tall * std.f32.min(1.0, tall / ROW_H / s.row_room().to_f32()))
+    (HEAD_H + (tall - long) * std.f64.min(1.0, s.down() / std.f64.max(1.0, s.most_down(h))).to_f32(), long)
+}
 priv fn State.drag_bar(mut s: State, at: Point) {
-    let share = std.f32.max(0.0, std.f32.min(1.0, (at.y - HEAD_H) / std.f32.max(1.0, at.h - HEAD_H))).to_f64()
-    s.top = (share * (s.row_room() - 1).to_f64()).to_u64()
+    let (_, long) = s.side_thumb(at.w, at.h)
+    let tall = at.h - HEAD_H - (if s.foot_thumb(at.w) is .Some(_) { BAR_W } else { 0.0 })
+    s.go_down(ui.clamp01((at.y - s.grip - HEAD_H) / std.f32.max(1.0, tall - long)).to_f64() * s.most_down(at.h), at.h)
 }
-
-/// The first column showing when scrolled all the way right.
-pub fn State.last_left(s: State, w: f32) -> u64 {
-    let (at, room) = (s.column_room() - 1, w - SIDE_W - BAR_W - s.width(s.column_room() - 1))
-    while at > 0 && room >= s.width(at - 1) { at -= 1; room -= s.width(at) }
-    at
-}
-priv fn State.before(s: State, column: u64) -> f32 { let x: f32 = 0.0; for j in 0..column { x += s.width(j) }; x }
 
 /// Where the bottom bar's thumb starts and how long it is. None when every column fits.
 pub fn State.foot_thumb(s: State, w: f32) -> Option<(f32, f32)> {
-    let last = s.last_left(w)
-    if last == 0 { return .None }
+    let most = s.most_across(w)
+    if most == 0.0 { return .None }
     let room = w - SIDE_W - BAR_W
-    let long = std.f32.max(32.0, room * std.f32.min(1.0, room / s.before(s.column_room())))
-    .Some((SIDE_W + (room - long) * std.f32.min(1.0, s.before(s.left) / s.before(last)), long))
+    let long = std.f32.max(32.0, room * room / (most + room))
+    .Some((SIDE_W + (room - long) * std.f32.min(1.0, s.across() / most), long))
 }
-
 priv fn State.drag_foot(mut s: State, at: Point) {
     let .Some((_, long)) = s.foot_thumb(at.w) else { return }
-    let last = s.last_left(at.w)
-    let share = std.f32.max(0.0, std.f32.min(1.0, (at.x - s.grip - SIDE_W) / std.f32.max(1.0, at.w - SIDE_W - BAR_W - long)))
-    // The nearest column edge.
-    let (want, x, column) = (share * s.before(last), 0.0f32, 0u64)
-    while column < last && x + s.width(column) / 2.0 < want { x += s.width(column); column += 1 }
-    s.left = column
+    s.go_across(ui.clamp01((at.x - s.grip - SIDE_W) / std.f32.max(1.0, at.w - SIDE_W - BAR_W - long)) * s.most_across(at.w), at.w)
 }
 
 /// The column whose right edge is at a point in the headings.
 priv fn State.edge_at(s: State, at: Point) -> Option<u64> {
     if at.y < 0.0 || at.y >= HEAD_H || at.x < SIDE_W || at.x >= at.w - BAR_W { return .None }
-    let x = SIDE_W
+    let x = SIDE_W - s.part_x
     for j in s.left..s.column_room() {
         x += s.width(j)
         if std.f32.abs(at.x - x) <= 5.0 { return .Some(j) }
@@ -523,7 +568,7 @@ priv fn State.edge_at(s: State, at: Point) -> Option<u64> {
     }
     .None
 }
-priv fn State.edge_x(s: State, column: u64) -> f32 { let x = SIDE_W; for j in s.left..=column { x += s.width(j) }; x }
+priv fn State.edge_x(s: State, column: u64) -> f32 { let x = SIDE_W - s.part_x; for j in s.left..=column { x += s.width(j) }; x }
 
 /// Makes a column as wide as what is in it, going by its first rows and the ones showing.
 priv fn State.fit(mut s: State, column: u64) {
@@ -532,6 +577,7 @@ priv fn State.fit(mut s: State, column: u64) {
         for i in from..std.num.min(to, s.rows()) { most = std.f32.max(most, s.face_width(s.model.book.face(s.sheet, i, column)) + 16.0) }
     }
     s.sized.insert((s.sheet, column), std.f32.min(most, 1000.0))
+    s.part_x = std.f32.min(s.part_x, s.width(s.left) - 1.0)
 }
 
 /// The cell nearest a point, for one over the headings too.
@@ -618,7 +664,14 @@ priv fn State.start_pointing(mut s: State, at: Point, extends: bool) -> bool {
 }
 
 priv fn State.press(mut s: State, at: Point, clicks: u32, extends: bool, mut cmds: ui.Cmds<Msg>) {
-    if at.x >= at.w - BAR_W && at.y >= HEAD_H { s.hold = .Bar; s.drag_bar(at); return }
+    s.glide = nako.ui.Offset {}
+    if at.x >= at.w - BAR_W && at.y >= HEAD_H {
+        let (y, long) = s.side_thumb(at.w, at.h)
+        s.hold = .Bar
+        s.grip = if at.y >= y && at.y < y + long { at.y - y } else { long / 2.0 }
+        s.drag_bar(at)
+        return
+    }
     if s.edge_at(at) is .Some(j) {
         if clicks == 2 { s.fit(j) } else { s.hold = .Edge(j); s.edge = .Some(j); s.grip = at.x - s.edge_x(j) }
         return
@@ -749,16 +802,19 @@ pub fn State.paste(mut s: State, text: str) {
 
 priv fn State.start_hints(mut s: State) { s.is_hinting = true; s.hint = 0; s.has_stepped = false }
 
+/// Typing goes on in the bar once its cell is scrolled out of sight.
+priv fn State.keep_field(mut s: State, mut cmds: ui.Cmds<Msg>) { if s.draft is .Some(_) && !s.in_bar && s.cell_spot(s.seen.w, s.seen.h) is .None { s.in_bar = true; cmds.focus(field_id()) } }
+
 pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if msg is .Theme { s.is_dark = !s.is_dark; cmds.focus(if s.draft is .Some(_) { s.edit_id() } else { grid_id() }); return }
     // The book is away while something slow is done to it.
     if s.is_busy { return }
-    if s.has_looks && !(msg is .Looks | .Drag(_) | .Lift | .Focus | .Slide(_)) { s.has_looks = false; if msg is .Press { .. } { return } }
+    if s.has_looks && !(msg is .Looks | .Glide(_) | .Drag(_) | .Lift | .Focus | .Slide(_)) { s.has_looks = false; if msg is .Press { .. } { return } }
     match msg {
         .Press { at, clicks, extends } => { s.seen = at; s.press(at, clicks, extends, mut cmds) },
         .Drag(at) => match s.hold {
             .None => { s.edge = s.edge_at(at) },
-            .Edge(j) => { let wide = at.x - s.grip - s.edge_x(j) + s.width(j); s.sized.insert((s.sheet, j), std.f32.max(24.0, std.f32.min(wide, 2000.0))) },
+            .Edge(j) => { let wide = at.x - s.grip - s.edge_x(j) + s.width(j); s.sized.insert((s.sheet, j), std.f32.max(if j == s.left { std.f32.max(24.0, s.part_x + 1.0) } else { 24.0 }, std.f32.min(wide, 2000.0))) },
             .Bar => s.drag_bar(at),
             .Foot => s.drag_foot(at),
             .Pointing => {
@@ -775,15 +831,15 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             // Typing goes on after scrolling, in the bar when the cell is out of sight.
             if (s.hold is .Bar | .Foot | .Edge(_)) && s.draft is .Some(_) { if s.cell_spot(s.seen.w, s.seen.h) is .None { s.in_bar = true }; cmds.focus(s.edit_id()) }
             s.hold = .None },
-        .Wheel { at, dx, dy } => {
-            s.part += dy / ROW_H
-            let go = std.f32.trunc(s.part)
-            s.part -= go
-            let fit = std.num.max(((at.h - HEAD_H - BAR_W) / ROW_H).to_i64(), 1)
-            s.top = std.num.clamp(s.top.to_i64() + go.to_i64(), 0, std.num.max(s.row_room().to_i64() - fit, 0)).to_u64()
-            if dx > 0.5 && s.left < s.last_left(at.w) { s.left += 1 } else if dx < -0.5 && s.left > 0 { s.left -= 1 }
-            if s.draft is .Some(_) && !s.in_bar && s.cell_spot(at.w, at.h) is .None { s.in_bar = true; cmds.focus(field_id()) }
+        .Wheel { at, dx, dy, is_precise } => {
+            s.seen = at
+            let nako.ui.Offset { x, y } = s.glide
+            // Turning back doesn't wait for the rest.
+            s.glide = nako.ui.Offset { x: (if x * dx < 0.0 { 0.0 } else { x }) + dx, y: (if y * dy < 0.0 { 0.0 } else { y }) + dy }
+            // A trackpad is smooth by itself. A wheel's clicks are spread out.
+            if is_precise { s.scroll(1.0); s.keep_field(mut cmds) }
         },
+        .Glide(ms) => { s.scroll(1.0 - std.f32.exp(-ms / 45.0)); s.keep_field(mut cmds) },
         .Key { key, mods, at } => { s.seen = at; s.key(key, mods, at, mut cmds) },
         // More can be typed before the field has the keyboard.
         .Type(text) => {

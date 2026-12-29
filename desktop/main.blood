@@ -80,6 +80,7 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
     let folder = std.path.join(nako.native.config_root(), "nako-sheets")
     s.is_dark = (try std.sys.Fs.read_text(std.path.join(folder, "theme"))).ok() == Option<str>.Some("dark")
     let was_dark = s.is_dark
+    let glided: u64 = 0
     let args = std.os.args()
     if !args.is_empty() { s.is_busy = true; s.jobs.push(.Open(args[0].clone())) }
     loop {
@@ -110,13 +111,20 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
             if n is .Went { .. } { continue }
             let _ = r.send(mut s, ui.app.MAIN, .Focus) { mut s, move msg, mut c => s.on(msg, mut c) }
         }
+        // Each frame of a scroll goes as far as the time since the last one.
+        if s.is_gliding() {
+            let ms = if glided == 0 { 16.0f32 } else { std.f32.min(((ui.WindowHost.now_ns() - glided).to_f64() / 1e6).to_f32(), 50.0) }
+            glided = ui.WindowHost.now_ns()
+            let _ = r.send(mut s, ui.app.MAIN, .Glide(ms)) { mut s, move msg, mut c => s.on(msg, mut c) }
+            changed = true
+        } else { glided = 0 }
         if s.calc is .Some(_) {
             s.turns += 1
             changed = true
             let end = ui.WindowHost.now_ns() + 12_000_000
             while s.step(512) && ui.WindowHost.now_ns() < end {}
         }
-        r.set_idle_wait_ms(if s.calc is .Some(_) { 1 } else { 30 })
+        r.set_idle_wait_ms(if s.calc is .Some(_) || s.is_gliding() { 1 } else { 30 })
         if changed { r.invalidate_all() }
     }
 }
