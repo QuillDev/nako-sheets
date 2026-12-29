@@ -47,6 +47,7 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { 
     if p.state.is_dark != p.was_dark { p.was_dark = p.state.is_dark; Browser.theme(if p.was_dark { 1 } else { 0 }) }
     let changed = false
     let _ = p.runner.with_window(ui.app.MAIN) { mut sh =>
+        let _ = sh.set_cursor(if p.state.edge is .Some(_) { .ResizeEW } else { .Default })
         if p.state.copies is .Some(text) { let _ = sh.clipboard_write(text); p.state.copies = .None }
         if p.state.wants_paste { p.state.wants_paste = false; changed = true; if sh.clipboard_read() is .Some(text) { p.state.paste(text) } }
     }

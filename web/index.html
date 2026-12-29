@@ -70,6 +70,7 @@
       ready: Promise.allSettled(['Inter-Regular', 'Inter-Medium'].map(name => document.fonts.load(`13px ${name}`))),
       addFiles: async files => { open(files[0]); return [] },
       imports: {
+        blood_ui_set_cursor(_, kind) { document.querySelector('canvas').style.cursor = ['', 'pointer', 'text', 'ew-resize', 'ns-resize'][kind] ?? ''; return 1n },
         sheets_pick: () => picker.click(),
         sheets_piece: (p, n) => { pieces.push(new Blob([memory(p, n)])) },
         sheets_theme(dark) {

@@ -198,7 +198,7 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     let end = s.left
     while end < s.column_room() && g.width() < w { g.add_column(s.width(end)); end += 1 }
     let head: Vec<nako.ui.Cell<Msg>> = [nako.ui.Cell<Msg> {}]
-    for j in s.left..end { head.push(nako.ui.Cell<Msg> { text: sheets.core.column_name(j), ink: nako.ui.GREY }) }
+    for _ in s.left..end { head.push(nako.ui.Cell<Msg> {}) }
     g.add_row(HEAD_H, "", move head)
     g.rules.push(0)
     let signs: Vec<(u64, u64, str, u32)> = []
@@ -223,6 +223,12 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     p.open(view)
     p.block(view, nako.ui.PAPER, 0.0)
     p.grid(g, nako.ui.Offset {}, .None)
+    p.open(nako.ui.spot(SIDE_W, 0.0, w - SIDE_W, HEAD_H))
+    for j in s.left..end {
+        let at = g.spot(nako.ui.Offset {}, 0, j - s.left + 1)
+        p.write(at, sheets.core.column_name(j), nako.ui.Type { size: 13.0, ink: nako.ui.GREY, align: .Center })
+        if s.edge == Option<u64>.Some(j) { p.block(nako.ui.spot(at.x + at.w - 1.5, 0.0, 3.0, HEAD_H), nako.ui.GREY, 1.5) }
+    }
     p.open(nako.ui.spot(SIDE_W, HEAD_H, w - SIDE_W, h - HEAD_H))
     for (i, j, sign, ink) in signs { let at = g.spot(nako.ui.Offset {}, i, j); p.write(nako.ui.spot(at.x + 8.0, at.y, at.w - 8.0, at.h), sign, nako.ui.Type { size: 13.0, ink }) }
     let b = s.block()
@@ -247,10 +253,11 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
             p.outline(at, color, 2.0)
         }
     }
-    let tall = h - HEAD_H
+    let tall = h - HEAD_H - (if s.foot_thumb(w) is .Some(_) { BAR_W } else { 0.0 })
     let long = std.f32.max(32.0, tall * std.f32.min(1.0, tall / ROW_H / s.row_room().to_f32()))
     let y = HEAD_H + (tall - long) * std.f32.min(1.0, (s.top.to_f64() / (s.row_room() - 1).to_f64()).to_f32())
     p.shade_round(nako.ui.spot(w - 10.0, y, 7.0, long), nako.ui.INK, 0.3, 3.5)
+    if s.foot_thumb(w) is .Some((x, wide)) { p.shade_round(nako.ui.spot(x, h - 10.0, wide, 7.0), nako.ui.INK, 0.3, 3.5) }
     p
 }
 
@@ -262,6 +269,7 @@ priv fn input(e: ui.InputEvent) -> ui.Reply<Msg> {
         .Move => .Send(.Drag(at)),
         .Up { .. } => .Send(.Lift),
         .Cancel => .Send(.Lift),
+        .Leave => .Send(.Drag(Point { x: -1.0, y: -1.0, ..at })),
         .Wheel { dx, dy, .. } => .Send(.Wheel { at, dx: if e.mods.shift { dy } else { dx }, dy: if e.mods.shift { 0.0 } else { dy } }),
         .Key { key, .. } => if !quick && (key is .Char { .. } | .Space | .Escape) { .Pass } else { .Send(.Key { key, mods: e.mods, at }) },
         .Text { text } => if text.is_empty() || text.byte(0) < 32 || quick { .Pass } else { .Send(.Type(text.clone())) },

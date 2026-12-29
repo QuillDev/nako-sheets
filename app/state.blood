@@ -55,7 +55,7 @@ pub enum News { Nothing, Went { doing: str, share: f32 }, Opened { path: str, mo
 pub struct Slot { pub row: u64 = 0, pub column: u64 = 0 }
 
 @derive(Copy, Eq)
-pub enum Hold { None, Cells, Bar, Pointing }
+pub enum Hold { None, Cells, Bar, Foot, Edge(u64), Pointing }
 
 @derive(Copy, Eq)
 pub enum Reach { Cells, Columns, Rows }
@@ -79,6 +79,10 @@ pub struct State {
     pub active: Slot = Slot {}
     pub head: Slot = Slot {}
     pub hold: Hold = .None
+    /// How far into the bottom bar's thumb, or past a column's edge, it is held.
+    pub grip: f32 = 0.0
+    /// The column whose right edge the pointer is on.
+    pub edge: Option<u64> = .None
     /// What is being typed, until Enter.
     pub draft: Option<str> = .None
     /// The text and caret both fields show: the draft, or else what the active cell holds.
@@ -99,6 +103,8 @@ pub struct State {
     pub cell_slid: f32 = 0.0
     pub bar_x: f32 = 0.0
     pub widths: Vec<f32> = []
+    /// Widths set by hand, by sheet and column.
+    pub sized: Map<(u64, u64), f32> = Map.new()
     pub totals: str = ""
     pub note: str = ""
     pub is_busy: bool = false
@@ -136,7 +142,7 @@ pub fn State.columns(s: State) -> u64 { if s.sheet < s.model.book.sheets.len() {
 /// Some empty room after the data.
 pub fn State.row_room(s: State) -> u64 { std.num.max(s.rows() + 50, 100) }
 pub fn State.column_room(s: State) -> u64 { std.num.max(s.columns() + 6, 26) }
-pub fn State.width(s: State, column: u64) -> f32 { if column < s.widths.len() { s.widths[column] } else { 100.0 } }
+pub fn State.width(s: State, column: u64) -> f32 { if s.sized.lookup((s.sheet, column)) is .Some(own) { own } else if column < s.widths.len() { s.widths[column] } else { 100.0 } }
 pub fn State.block(s: State) -> sheets.core.Place {
     sheets.core.Place { sheet: s.sheet, top: std.num.min(s.active.row, s.head.row), left: std.num.min(s.active.column, s.head.column), bottom: std.num.max(s.active.row, s.head.row), right: std.num.max(s.active.column, s.head.column) }
 }
@@ -462,7 +468,7 @@ pub fn State.slot_at(s: State, at: Point) -> Option<Slot> {
 
 /// Scrolls until a cell shows.
 priv fn State.reveal(mut s: State, to: Slot, at: Point) {
-    let fit = std.num.max(((at.h - HEAD_H) / ROW_H).to_u64(), 1)
+    let fit = std.num.max(((at.h - HEAD_H - BAR_W) / ROW_H).to_u64(), 1)
     if to.row < s.top { s.top = to.row } else if to.row >= s.top + fit { s.top = to.row + 1 - fit }
     if to.column < s.left { s.left = to.column; return }
     let room = at.w - SIDE_W - BAR_W
@@ -477,6 +483,55 @@ priv fn State.reveal(mut s: State, to: Slot, at: Point) {
 priv fn State.drag_bar(mut s: State, at: Point) {
     let share = std.f32.max(0.0, std.f32.min(1.0, (at.y - HEAD_H) / std.f32.max(1.0, at.h - HEAD_H))).to_f64()
     s.top = (share * (s.row_room() - 1).to_f64()).to_u64()
+}
+
+/// The first column showing when scrolled all the way right.
+pub fn State.last_left(s: State, w: f32) -> u64 {
+    let (at, room) = (s.column_room() - 1, w - SIDE_W - BAR_W - s.width(s.column_room() - 1))
+    while at > 0 && room >= s.width(at - 1) { at -= 1; room -= s.width(at) }
+    at
+}
+priv fn State.before(s: State, column: u64) -> f32 { let x: f32 = 0.0; for j in 0..column { x += s.width(j) }; x }
+
+/// Where the bottom bar's thumb starts and how long it is. None when every column fits.
+pub fn State.foot_thumb(s: State, w: f32) -> Option<(f32, f32)> {
+    let last = s.last_left(w)
+    if last == 0 { return .None }
+    let room = w - SIDE_W - BAR_W
+    let long = std.f32.max(32.0, room * std.f32.min(1.0, room / s.before(s.column_room())))
+    .Some((SIDE_W + (room - long) * std.f32.min(1.0, s.before(s.left) / s.before(last)), long))
+}
+
+priv fn State.drag_foot(mut s: State, at: Point) {
+    let .Some((_, long)) = s.foot_thumb(at.w) else { return }
+    let last = s.last_left(at.w)
+    let share = std.f32.max(0.0, std.f32.min(1.0, (at.x - s.grip - SIDE_W) / std.f32.max(1.0, at.w - SIDE_W - BAR_W - long)))
+    // The nearest column edge.
+    let (want, x, column) = (share * s.before(last), 0.0f32, 0u64)
+    while column < last && x + s.width(column) / 2.0 < want { x += s.width(column); column += 1 }
+    s.left = column
+}
+
+/// The column whose right edge is at a point in the headings.
+priv fn State.edge_at(s: State, at: Point) -> Option<u64> {
+    if at.y < 0.0 || at.y >= HEAD_H || at.x < SIDE_W || at.x >= at.w - BAR_W { return .None }
+    let x = SIDE_W
+    for j in s.left..s.column_room() {
+        x += s.width(j)
+        if std.f32.abs(at.x - x) <= 5.0 { return .Some(j) }
+        if x > at.x + 5.0 { return .None }
+    }
+    .None
+}
+priv fn State.edge_x(s: State, column: u64) -> f32 { let x = SIDE_W; for j in s.left..=column { x += s.width(j) }; x }
+
+/// Makes a column as wide as what is in it, going by its first rows and the ones showing.
+priv fn State.fit(mut s: State, column: u64) {
+    let most: f32 = 50.0
+    for (from, to) in [(0u64, 10_000u64), (s.top, s.top + 100)] {
+        for i in from..std.num.min(to, s.rows()) { most = std.f32.max(most, s.face_width(s.model.book.face(s.sheet, i, column)) + 16.0) }
+    }
+    s.sized.insert((s.sheet, column), std.f32.min(most, 1000.0))
 }
 
 /// The cell nearest a point, for one over the headings too.
@@ -564,6 +619,17 @@ priv fn State.start_pointing(mut s: State, at: Point, extends: bool) -> bool {
 
 priv fn State.press(mut s: State, at: Point, clicks: u32, extends: bool, mut cmds: ui.Cmds<Msg>) {
     if at.x >= at.w - BAR_W && at.y >= HEAD_H { s.hold = .Bar; s.drag_bar(at); return }
+    if s.edge_at(at) is .Some(j) {
+        if clicks == 2 { s.fit(j) } else { s.hold = .Edge(j); s.edge = .Some(j); s.grip = at.x - s.edge_x(j) }
+        return
+    }
+    if at.y >= at.h - BAR_W && at.x >= SIDE_W && s.foot_thumb(at.w) is .Some((x, long)) {
+        s.hold = .Foot
+        // A press beside the thumb brings its middle there.
+        s.grip = if at.x >= x && at.x < x + long { at.x - x } else { long / 2.0 }
+        s.drag_foot(at)
+        return
+    }
     s.is_hinting = false
     if s.start_pointing(at, extends) { cmds.focus(s.edit_id()); return }
     let was_away = s.is_away()
@@ -691,8 +757,10 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match msg {
         .Press { at, clicks, extends } => { s.seen = at; s.press(at, clicks, extends, mut cmds) },
         .Drag(at) => match s.hold {
-            .None => (),
+            .None => { s.edge = s.edge_at(at) },
+            .Edge(j) => { let wide = at.x - s.grip - s.edge_x(j) + s.width(j); s.sized.insert((s.sheet, j), std.f32.max(24.0, std.f32.min(wide, 2000.0))) },
             .Bar => s.drag_bar(at),
+            .Foot => s.drag_foot(at),
             .Pointing => {
                 let to = s.nearest(at)
                 if at.y > at.h - 8.0 && to.row + 1 < s.row_room() { s.top += 1 }
@@ -703,14 +771,17 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 if to != s.head { s.head = to; if s.rows() < MANY { s.total() } else { s.totals = "" } }
             },
         },
-        .Lift => { if s.hold is .Cells { s.total() }; if s.hold is .Pointing { cmds.focus(s.edit_id()) }; s.hold = .None },
+        .Lift => { if s.hold is .Cells { s.total() }; if s.hold is .Pointing { cmds.focus(s.edit_id()) }
+            // Typing goes on after scrolling, in the bar when the cell is out of sight.
+            if (s.hold is .Bar | .Foot | .Edge(_)) && s.draft is .Some(_) { if s.cell_spot(s.seen.w, s.seen.h) is .None { s.in_bar = true }; cmds.focus(s.edit_id()) }
+            s.hold = .None },
         .Wheel { at, dx, dy } => {
             s.part += dy / ROW_H
             let go = std.f32.trunc(s.part)
             s.part -= go
-            let fit = std.num.max(((at.h - HEAD_H) / ROW_H).to_i64(), 1)
+            let fit = std.num.max(((at.h - HEAD_H - BAR_W) / ROW_H).to_i64(), 1)
             s.top = std.num.clamp(s.top.to_i64() + go.to_i64(), 0, std.num.max(s.row_room().to_i64() - fit, 0)).to_u64()
-            if dx > 0.5 && s.left + 1 < s.column_room() { s.left += 1 } else if dx < -0.5 && s.left > 0 { s.left -= 1 }
+            if dx > 0.5 && s.left < s.last_left(at.w) { s.left += 1 } else if dx < -0.5 && s.left > 0 { s.left -= 1 }
             if s.draft is .Some(_) && !s.in_bar && s.cell_spot(at.w, at.h) is .None { s.in_bar = true; cmds.focus(field_id()) }
         },
         .Key { key, mods, at } => { s.seen = at; s.key(key, mods, at, mut cmds) },
@@ -770,7 +841,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// Another book takes this one's place.
-pub fn State.forget(mut s: State) { s.calc = .None; s.saves_next = false; s.undos = []; s.redos = [] }
+pub fn State.forget(mut s: State) { s.calc = .None; s.saves_next = false; s.undos = []; s.redos = []; s.sized = Map.new() }
 
 pub fn State.hear(mut s: State, move news: News) {
     if news is .Went { doing, share } { s.doing = doing.clone(); s.share = .Some(share); return }

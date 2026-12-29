@@ -93,6 +93,7 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
         let changed = false
         if s.is_dark != was_dark { was_dark = s.is_dark; let _ = nako.native.write_private(folder, "theme", if was_dark { "dark" } else { "light" }) }
         let _ = r.with_window(ui.app.MAIN) { mut sh =>
+            let _ = sh.set_cursor(if s.edge is .Some(_) { .ResizeEW } else { .Default })
             if s.copies is .Some(text) { let _ = sh.clipboard_write(text); s.copies = .None }
             if s.wants_paste { s.wants_paste = false; changed = true; if sh.clipboard_read() is .Some(text) { s.paste(text) } }
             if sh.take_drop() is .Some(list) && !s.is_busy { let paths = nako.native.file_paths(list); if !paths.is_empty() { s.is_busy = true; changed = true; s.jobs.push(.Open(paths[0].clone())) } }
