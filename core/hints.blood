@@ -1,0 +1,160 @@
+/// What a formula being typed could go on with.
+namespace sheets.core
+
+/// Every function, with what it takes. The ones used most come first.
+pub const FUNCTIONS: [(str, str); 94] = [
+    ("SUM", "number, ..."),
+    ("SUMIFS", "sum range, range, test, ..."),
+    ("SUMIF", "range, test, sum range"),
+    ("SUMPRODUCT", "range, range, ..."),
+    ("SUBTOTAL", "kind, range"),
+    ("COUNT", "value, ..."),
+    ("COUNTIFS", "range, test, ..."),
+    ("COUNTIF", "range, test"),
+    ("COUNTA", "value, ..."),
+    ("COUNTBLANK", "range"),
+    ("AVERAGE", "number, ..."),
+    ("AVERAGEIFS", "average range, range, test, ..."),
+    ("AVERAGEIF", "range, test, average range"),
+    ("MIN", "number, ..."),
+    ("MINIFS", "min range, range, test, ..."),
+    ("MAX", "number, ..."),
+    ("MAXIFS", "max range, range, test, ..."),
+    ("IF", "test, if true, if false"),
+    ("IFERROR", "value, if error"),
+    ("IFNA", "value, if missing"),
+    ("IFS", "test, value, ..."),
+    ("SWITCH", "value, match, result, ..."),
+    ("AND", "test, ..."),
+    ("OR", "test, ..."),
+    ("NOT", "test"),
+    ("XLOOKUP", "value, look in, return, if missing, match"),
+    ("VLOOKUP", "value, table, column, sorted"),
+    ("HLOOKUP", "value, table, row, sorted"),
+    ("INDEX", "range, row, column"),
+    ("MATCH", "value, range, match"),
+    ("XMATCH", "value, range, match"),
+    ("FILTER", "range, keep, if empty"),
+    ("UNIQUE", "range"),
+    ("ROUND", "number, digits"),
+    ("ROUNDUP", "number, digits"),
+    ("ROUNDDOWN", "number, digits"),
+    ("TRUNC", "number, digits"),
+    ("INT", "number"),
+    ("ABS", "number"),
+    ("MOD", "number, divisor"),
+    ("CEILING", "number, step"),
+    ("FLOOR", "number, step"),
+    ("SIGN", "number"),
+    ("SQRT", "number"),
+    ("POWER", "number, power"),
+    ("EXP", "number"),
+    ("LN", "number"),
+    ("LOG", "number, base"),
+    ("LOG10", "number"),
+    ("PI", ""),
+    ("PRODUCT", "number, ..."),
+    ("MEDIAN", "number, ..."),
+    ("LARGE", "range, k"),
+    ("SMALL", "range, k"),
+    ("STDEV", "number, ..."),
+    ("STDEV.S", "number, ..."),
+    ("STDEV.P", "number, ..."),
+    ("VAR", "number, ..."),
+    ("VAR.S", "number, ..."),
+    ("VAR.P", "number, ..."),
+    ("DATE", "year, month, day"),
+    ("TODAY", ""),
+    ("NOW", ""),
+    ("YEAR", "date"),
+    ("MONTH", "date"),
+    ("DAY", "date"),
+    ("WEEKDAY", "date, kind"),
+    ("EDATE", "date, months"),
+    ("EOMONTH", "date, months"),
+    ("DATEVALUE", "text"),
+    ("CONCAT", "text, ..."),
+    ("CONCATENATE", "text, ..."),
+    ("TEXTJOIN", "between, skip empty, text, ..."),
+    ("LEFT", "text, count"),
+    ("RIGHT", "text, count"),
+    ("MID", "text, start, count"),
+    ("LEN", "text"),
+    ("UPPER", "text"),
+    ("LOWER", "text"),
+    ("TRIM", "text"),
+    ("FIND", "find, text, start"),
+    ("SEARCH", "find, text, start"),
+    ("SUBSTITUTE", "text, old, new, which"),
+    ("EXACT", "text, text"),
+    ("REPT", "text, times"),
+    ("VALUE", "text"),
+    ("ISBLANK", "value"),
+    ("ISERROR", "value"),
+    ("ISNA", "value"),
+    ("ISNUMBER", "value"),
+    ("ISTEXT", "value"),
+    ("NA", ""),
+    ("ROWS", "range"),
+    ("COLUMNS", "range"),
+]
+
+/// Something to put in place of the text from `from` to the caret. `sheet` is set for the name of one.
+pub struct Hint { pub from: u64, pub text: str, pub name: str, pub takes: str = "", pub sheet: Option<u64> = .None }
+
+/// A sheet's name as it goes before a cell, in quotes when it needs them.
+pub fn sheet_prefix(name: str) -> str {
+    let is_plain = !name.is_empty() && !is_digit(name.byte(0)) && corner(name) is .None
+    for c in std.bytes.of_str(name) { if !is_letter(c) && !is_digit(c) && c != '_' { is_plain = false } }
+    if is_plain { "$name!" } else { "'${name.replace("'", "''")}'!" }
+}
+
+/// Whether a word is a whole cell, such as `Q1`, and so already means something.
+pub fn is_cell(word: str) -> bool { if corner(word) is .Some(c) { c.row is .Some(_) && c.column is .Some(_) } else { false } }
+
+/// Functions and sheets for the name being typed at `caret`. Ones that start with it go before ones that only contain it. `home` is the sheet the formula is on.
+pub fn hints(text: str, caret: u64, sheets: Vec<str>, home: u64) -> Vec<Hint> {
+    if !text.starts_with("=") || caret > text.len() || caret < 2 { return [] }
+    if caret < text.len() && is_word(text.byte(caret)) { return [] }
+    // Where the piece being typed starts, and the quote it is in.
+    let (start, quote) = (1u64, 0u8)
+    for i in 1..caret {
+        let c = text.byte(i)
+        if quote != 0 { if c == quote { quote = 0; start = i + 1 }; continue }
+        if c == '"' || c == '\'' { quote = c; start = i + 1; continue }
+        for mark in std.bytes.of_str("=+-*/^&(),<>:!%#") { if c == mark { start = i + 1 } }
+    }
+    if quote == '"' { return [] }
+    if start > 1 && quote == 0 { let c = text.byte(start - 1); if c == '!' || c == ':' || c == '"' || c == '\'' { return [] } }
+    let (first, more): (Vec<Hint>, Vec<Hint>) = ([], [])
+    if quote == 0 {
+        let from = caret
+        while from > start && is_word(text.byte(from - 1)) { from -= 1 }
+        if from == caret || !is_letter(text.byte(from)) { return [] }
+        let word = upper(text[from..caret].clone())
+        for (name, takes) in FUNCTIONS {
+            if !name.contains(word) { continue }
+            let hint = Hint { from, text: if takes.is_empty() { "$name()" } else { "$name(" }, name: name.clone(), takes: takes.clone() }
+            if name.starts_with(word) { first.push(move hint) } else if word.len() > 1 { more.push(move hint) }
+        }
+    }
+    for i in 0..sheets.len() {
+        if i == home { continue }
+        let name = upper(sheets[i])
+        // Names have spaces, so as many words back as still fit it are part of it.
+        let from = start
+        while from < caret {
+            let word = upper(text[from..caret].clone())
+            if text.byte(from) != ' ' && name.contains(word) { break }
+            from += 1
+            while from < caret && (!text.is_char_boundary(from) || (text.byte(from - 1) != ' ' && quote == 0)) { from += 1 }
+            if quote != 0 { from = caret }
+        }
+        if from == caret && !(quote != 0 && start == caret) { continue }
+        let word = upper(text[from..caret].clone())
+        let hint = Hint { from: if quote != 0 { start - 1 } else { from }, text: sheet_prefix(sheets[i]), name: sheets[i].clone(), sheet: .Some(i) }
+        if name.starts_with(word) { first.push(move hint) } else { more.push(move hint) }
+    }
+    first.append_move(move more)
+    first
+}

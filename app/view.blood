@@ -7,10 +7,32 @@ pub fn cell_id() -> ui.Id { ui.Id.root().child("root").child("cells").child("pla
 /// Notes how far the kit has slid each field's text, so the colored words go along. True when that changed.
 pub fn State.follow_fields(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let (bar, cell) = (slid(scene, field_id()), slid(scene, cell_id()))
-    if bar == s.bar_slid && cell == s.cell_slid { return false }
+    let bar_x = if scene.rect_of(field_id()) is .Some(at) { at.x } else { s.bar_x }
+    let has_moved = s.follow_caret(scene)
+    if bar == s.bar_slid && cell == s.cell_slid && bar_x == s.bar_x { return has_moved }
     s.bar_slid = bar
     s.cell_slid = cell
+    s.bar_x = bar_x
     true
+}
+
+/// Notes where the arrows or a click moved the caret, which the kit keeps to itself, and which field has the keyboard.
+priv fn State.follow_caret(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let id = scene.eph.focus
+    if id != field_id() && id != cell_id() { return false }
+    let has_moved = false
+    if s.draft is .Some(_) && s.in_bar != (id == field_id()) { s.in_bar = id == field_id(); has_moved = true }
+    for f in scene.slab.v.fields {
+        // One drawn before the last change has an old caret.
+        if f.id != id || f.text_rev != s.field.rev { continue }
+        let (anchor, caret) = (s.field.selection.anchor, s.field.selection.caret)
+        if scene.eph.selection is .Some(own) && own.field == id { anchor = own.anchor.to_u64(); caret = own.head.to_u64() } else if scene.eph.caret is .Some(own) && own.field == id { anchor = own.at.to_u64(); caret = anchor }
+        if anchor == s.field.selection.anchor && caret == s.field.selection.caret { continue }
+        s.field.select(anchor, caret)
+        s.pointed = .None
+        has_moved = true
+    }
+    has_moved
 }
 priv fn slid(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
     let .Some(node) = scene.slab.v.decl.find(id) else { return 0.0 }
@@ -35,7 +57,10 @@ priv fn colored(text: str) -> Vec<(sheets.core.Reference, u32)> {
 }
 
 /// A field that shows the cells a formula names in color. The kit draws a field in one color, so the words are painted under it and its own are clear.
-priv fn formula_field(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: f32, size: f32, look: ui.Style, slid: f32, in_bar: bool) {
+priv fn formula_field(mut v: ui.View<Msg>, key: str, s: State, w: ui.Sizing, h: f32, size: f32, look: ui.Style, in_bar: bool) {
+    let field = if s.is_busy { ui.TextField {} } else { s.field.clone() }
+    let text = field.value.clone()
+    let slid = if in_bar { s.bar_slid } else { s.cell_slid }
     let font = ui.Font.sized(size, 0)
     v.stack(key, ui.Box { w, h: .Fixed(h), style: v.style(ui.Style { clip_children: true, ..look }) }) { mut v =>
         let parts = colored(text)
@@ -56,10 +81,44 @@ priv fn formula_field(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h:
         }
         // The kit writes an empty field's label in it, which would read as what the cell holds.
         let own = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), color: if text.is_empty() || !parts.is_empty() { .Some(ui.Color.clear()) } else { ink(nako.ui.INK) }, caret_ink: ink(nako.ui.INK), pad: ui.Insets.xy(8.0, 0.0), font })
-        v.field("typed", if in_bar { "Formula" } else { "Cell" }, text, ui.FieldSpec { h: .Fixed(h), style: own }, { move own => Msg.Typed { text: move own, in_bar } })
+        v.text_field("typed", if in_bar { "Formula" } else { "Cell" }, field, ui.FieldSpec { h: .Fixed(h), style: own }, { move change => Msg.Typed { change: move change, in_bar } })
         v.on_key(.Enter, ui.Mods {}, .Enter)
         v.on_key(.Tab, ui.Mods {}, .Next)
         v.on_key(.Escape, ui.Mods {}, .Cancel)
+        if !s.hints().is_empty() {
+            v.on_key(.Up, ui.Mods {}, .Step(true))
+            v.on_key(.Down, ui.Mods {}, .Step(false))
+        }
+    }
+}
+
+priv const HINTS: u64 = 8
+priv const HINT_H: f32 = 28.0
+priv const HINT_W: f32 = 380.0
+
+/// The suggestions, under the field being typed in.
+priv fn hint_list(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let all = s.hints()
+    if all.is_empty() { return }
+    let tall = std.num.min(all.len(), HINTS).to_f32() * HINT_H + 10.0
+    let spot: Option<nako.ui.Spot> = if s.in_bar { .None } else { s.cell_spot(w, h) }
+    let (x, y, slid, size) = if spot is .Some(at) { (at.x, if at.y + ROW_H + tall + 4.0 <= h { at.y + ROW_H + 4.0 } else { std.f32.max(at.y - tall - 4.0, 0.0) }, s.cell_slid, 13.0f32) } else { (s.bar_x, 0.0f32, s.bar_slid, 14.0f32) }
+    x += slid + v.measure_text(s.field.value[0..all[0].from].clone(), ui.Font.sized(size, 0))
+    x = std.f32.max(4.0, std.f32.min(x, w - HINT_W - 18.0))
+    let first = if s.hint >= HINTS { s.hint + 1 - HINTS } else { 0 }
+    let short = nako.ui.Paper<Msg> { text: s.text.clone() }
+    v.col("hints", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(HINT_W), h: .Fixed(tall), pad: ui.Insets.all(5.0), style: v.style(ui.Style { bg: ink(nako.ui.FILL), border: ink(nako.ui.HOVER), border_w: 1.0, radius: 8.0 }) }) { mut v =>
+            for i in first..std.num.min(first + HINTS, all.len()) {
+                let look = ui.Style { bg: if i == s.hint { ink(nako.ui.HOVER) } else { .Some(ui.Color.clear()) }, hover_bg: ink(nako.ui.HOVER), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) }
+                nako.ui.press(mut v, "hint $i", all[i].name, ui.Box { w: .Fixed(HINT_W - 10.0), h: .Fixed(HINT_H), gap: 10.0, align: .Center }, look, true, .Take(i)) { mut v =>
+                    let name = short.short(all[i].name, 13.0, nako.ui.MEDIUM, HINT_W - 40.0)
+                    v.text("name", name, v.style(ui.Style { color: ink(nako.ui.INK), font: ui.Font.sized(13.0, nako.ui.MEDIUM) }))
+                    let room = HINT_W - 50.0 - s.text.width(name, nako.ui.MEDIUM, 13.0)
+                    if !all[i].takes.is_empty() { v.text("takes", short.short(all[i].takes, 12.0, 0, room), v.style(ui.Style { color: ink(nako.ui.GREY), font: ui.Font.sized(12.0, 0) })) }
+                }
+            }
+        }
     }
 }
 
@@ -108,16 +167,16 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     p.grid(g, nako.ui.Offset {}, .None)
     p.open(nako.ui.spot(SIDE_W, HEAD_H, w - SIDE_W, h - HEAD_H))
     let b = s.block()
-    for i in s.top..last { for j in s.left..end {
+    if !s.is_away() { for i in s.top..last { for j in s.left..end {
         if i < b.top || i > b.bottom || j < b.left || j > b.right { continue }
         let at = g.spot(nako.ui.Offset {}, i - s.top + 1, j - s.left + 1)
         if i == s.active.row && j == s.active.column { p.outline(at, nako.ui.ACCENT, 2.0) } else { p.shade(at, nako.ui.INK, 0.12) }
-    } }
+    } } }
     // The cells a formula names, while it is typed.
-    if s.draft is .Some(text) {
-        for (one, color) in colored(text) {
+    if s.draft is .Some(_) {
+        for (one, color) in colored(s.field.value) {
             let a = one.area
-            if !a.sheet.is_empty() && sheets.core.upper(a.sheet) != sheets.core.upper(s.model.book.sheets[s.sheet].name) { continue }
+            if a.sheet.is_empty() { if s.is_away() { continue } } else if sheets.core.upper(a.sheet) != sheets.core.upper(s.model.book.sheets[s.sheet].name) { continue }
             if a.bottom < s.top || a.top >= last || a.right < s.left || a.left >= end { continue }
             // An edge out of sight goes a little past the view, which cuts it off.
             let first = g.spot(nako.ui.Offset {}, std.num.max(a.top, s.top) - s.top + 1, std.num.max(a.left, s.left) - s.left + 1)
@@ -178,23 +237,24 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             button(mut v, "save", "Save as CSV", false, .Save)
             button(mut v, "fill", "Fill down", false, .Fill)
             v.text_box("cell", slot_name(s.active), .Fixed(84.0), .Fixed(20.0), v.style(ui.Style { color: ink(nako.ui.GREY), font: ui.Font.aligned(13.0, 0, .Right) }))
-            let text = if s.draft is .Some(own) { own.clone() } else if s.is_busy { "" } else { s.model.text(s.sheet, s.active.row, s.active.column) }
-            formula_field(mut v, "formula", text, .Fill, 30.0, 14.0, ui.Style { bg: ink(nako.ui.FILL), radius: 8.0 }, s.bar_slid, true)
+            formula_field(mut v, "formula", s, .Fill, 30.0, 14.0, ui.Style { bg: ink(nako.ui.FILL), radius: 8.0 }, true)
         }
         let tall = std.f32.max(h - 48.0 - 40.0, 60.0)
         v.stack("cells", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
             v.stack("grid", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
-                if s.is_busy { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, text: str) -> Msg => Msg.Typed { text: text.clone(), in_bar: true } }) }
+                if s.is_busy { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, _text: str) -> Msg => Msg.Focus }) }
             }
             v.on_input { move e => input(e) }
             if s.is_busy { return }
-            let .Some(text) = s.draft else { return }
-            let .Some(at) = s.cell_spot(w, tall) else { return }
-            let need = v.measure_text(text, ui.Font.sized(13.0, 0)) + 24.0
-            let wide = std.f32.max(at.w, std.f32.min(need, w - at.x - BAR_W))
-            v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
-                formula_field(mut v, "cell", text, .Fixed(wide), ROW_H, 13.0, ui.Style { bg: ink(nako.ui.PAPER), border: ink(nako.ui.ACCENT), border_w: 2.0 }, s.cell_slid, false)
+            if s.draft is .None { return }
+            if s.cell_spot(w, tall) is .Some(at) {
+                let need = v.measure_text(s.field.value, ui.Font.sized(13.0, 0)) + 24.0
+                let wide = std.f32.max(at.w, std.f32.min(need, w - at.x - BAR_W))
+                v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    formula_field(mut v, "cell", s, .Fixed(wide), ROW_H, 13.0, ui.Style { bg: ink(nako.ui.PAPER), border: ink(nako.ui.ACCENT), border_w: 2.0 }, false)
+                }
             }
+            hint_list(s, mut v, w, tall)
         }
         v.row("foot", ui.Box { h: .Fixed(40.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             nako.ui.strip(mut v, "sheets", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 4.0 }) { mut v =>

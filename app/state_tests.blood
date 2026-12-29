@@ -1,0 +1,88 @@
+namespace sheets.app
+
+/// Two sheets, with every column 100 wide.
+priv fn state() -> State {
+    let one = sheets.core.read_csv(std.bytes.of_str("1,2,3\n4,5,6\n7,8,9\n"), "One")
+    let s = State {}
+    s.model.book.sheets = [one.sheets[0].clone(), sheets.core.Sheet { name: "My Income", ..one.sheets[0].clone() }]
+    s.show_sheet(0)
+    s.widths = []
+    s
+}
+priv fn State.tell(mut s: State, msg: Msg) { let c = ui.Cmds<Msg>.new(); s.on(msg, mut c); s.widths = [] }
+priv fn State.click(mut s: State, column: f32, row: f32, extends: bool = false) {
+    s.tell(.Press { at: Point { x: SIDE_W + column * 100.0 + 50.0, y: HEAD_H + row * ROW_H + 10.0, w: 1200.0, h: 700.0 }, clicks: 1, extends })
+    s.tell(.Lift)
+}
+priv fn State.key_in(mut s: State, text: str) { s.tell(.Typed { change: ui.FieldChange { operation: .Type, selection: s.field.selection, text: text.clone() }, in_bar: false }) }
+
+test "shift stretches the cells in a formula, clicked or typed" {
+    let s = state()
+    s.click(4.0, 0.0)
+    s.tell(.Type("=SUM("))
+    s.click(0.0, 0.0)
+    s.click(1.0, 2.0, true)
+    assert s.field.value == "=SUM(A1:B3"
+    s.click(2.0, 1.0, true)
+    assert s.field.value == "=SUM(A1:C2"
+    s.click(1.0, 1.0)
+    assert s.field.value == "=SUM(B2"
+    s.key_in("+A1")
+    s.click(0.0, 2.0, true)
+    assert s.field.value == "=SUM(B2+A1:A3"
+    s.tell(.Enter)
+    assert s.draft is .None && s.model.text(0, 0, 4) == "=SUM(B2+A1:A3)"
+}
+
+test "cells are picked in the middle of a formula" {
+    let s = state()
+    s.click(4.0, 0.0)
+    s.tell(.Type("=SUM()*2"))
+    s.field.select(5, 5)
+    s.click(0.0, 0.0)
+    s.click(0.0, 2.0, true)
+    assert s.field.value == "=SUM(A1:A3)*2"
+}
+
+test "another sheet's cells go in with its name, and the formula lands where it began" {
+    let s = state()
+    s.click(4.0, 1.0)
+    s.tell(.Type("=SUM("))
+    s.tell(.Sheet(1))
+    s.click(0.0, 0.0)
+    s.click(1.0, 1.0, true)
+    assert s.sheet == 1 && s.field.value == "=SUM('My Income'!A1:B2"
+    s.tell(.Enter)
+    assert s.sheet == 0 && s.model.text(0, 1, 4) == "=SUM('My Income'!A1:B2)"
+    assert s.model.book.shown(s.model.book.sheets[0].cell(1, 4)) == "12"
+    assert s.model.text(1, 1, 4) == ""
+}
+
+test "leaving a formula from another sheet goes back unchanged" {
+    let s = state()
+    s.click(4.0, 1.0)
+    s.tell(.Type("=1+"))
+    s.tell(.Sheet(1))
+    s.tell(.Cancel)
+    assert s.sheet == 0 && s.draft is .None && s.model.text(0, 1, 4) == "" && s.active == Slot { row: 1, column: 4 }
+}
+
+test "suggestions go in with Tab or Enter, and a sheet can be pointed at right away" {
+    let s = state()
+    s.click(4.0, 0.0)
+    s.tell(.Type("=su"))
+    s.tell(.Next)
+    assert s.field.value == "=SUM("
+    s.key_in("my")
+    s.tell(.Enter)
+    assert s.field.value == "=SUM('My Income'!" && s.sheet == 1
+    s.click(2.0, 0.0)
+    s.click(2.0, 2.0, true)
+    s.tell(.Enter)
+    assert s.model.text(0, 0, 4) == "=SUM('My Income'!C1:C3)"
+    s.click(4.0, 1.0)
+    s.tell(.Type("=su"))
+    s.tell(.Step(false))
+    s.tell(.Enter)
+    assert s.field.value == "=SUMIFS("
+}

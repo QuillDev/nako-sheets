@@ -1,0 +1,26 @@
+namespace sheets.core
+
+priv fn names(text: str) -> str { std.text.join([h.name.clone() for h in hints(text, text.len(), ["Summary", "My Income Accounts", "Bob's Q1"], 0)], "|") }
+
+test "every suggested function exists" {
+    for (name, _) in FUNCTIONS {
+        let m = Model { book: read_csv(std.bytes.of_str("1\n"), "One") }
+        m.set(0, 0, 3, "=$name(1,1,1)")?
+        m.refresh([Place { sheet: 0, top: 0, left: 3, bottom: 0, right: 3 }])
+        std.test.assert_eq(name, m.book.shown(m.book.sheets[0].cell(0, 3)) == "#NAME?", false)
+    }
+}
+
+test "names being typed find functions and sheets, and nothing else does" {
+    assert names("=sumi") == "SUMIFS|SUMIF"
+    assert names("=SUM(B2)+xlo") == "XLOOKUP"
+    assert names("=my inc") == "My Income Accounts" && names("='my") == "My Income Accounts" && names("=1+accounts") == "My Income Accounts"
+    for text in ["sum", "=", "=SUM(", "=\"sum", "=B2", "=Data!su", "=12", "='My Income Accounts'!"] { std.test.assert_eq(text, names(text), "") }
+}
+
+test "a sheet replaces all of its name that was typed, with quotes when it needs them" {
+    let h = hints("=2*my inc", 9, ["One", "My Income Accounts"], 0)
+    assert h[0].from == 3 && h[0].text == "'My Income Accounts'!"
+    assert hints("='bo", 4, ["One", "Bob's Q1"], 0)[0].from == 1
+    assert sheet_prefix("Bob's Q1") == "'Bob''s Q1'!" && sheet_prefix("Data") == "Data!" && sheet_prefix("Q1") == "'Q1'!"
+}

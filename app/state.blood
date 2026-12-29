@@ -13,9 +13,12 @@ pub enum Msg {
     /// Typing over a cell starts a new value.
     Type(str)
     /// What is being typed changed, in the bar or in the cell itself.
-    Typed { text: str, in_bar: bool }
+    Typed { change: ui.FieldChange, in_bar: bool }
     /// Keeps what was typed and goes right.
     Next
+    /// Moves through the suggestions, or takes one.
+    Step(bool)
+    Take(u64)
     /// Puts the keyboard where the typing goes on.
     FocusEdit
     Enter
@@ -41,6 +44,13 @@ pub struct Slot { pub row: u64 = 0, pub column: u64 = 0 }
 @derive(Copy, Eq)
 pub enum Hold { None, Cells, Bar, Pointing }
 
+@derive(Copy, Eq)
+pub enum Reach { Cells, Columns, Rows }
+
+/// Cells put in a formula by pointing at them. `at` to `end` is their text, and `from` where pointing began.
+@derive(Copy)
+pub struct Pointed { pub at: u64, pub end: u64, pub from: Slot, pub sheet: u64, pub reach: Reach }
+
 pub struct State {
     pub model: sheets.core.Model = sheets.core.Model { book: sheets.core.Book { sheets: [sheets.core.Sheet {}] } }
     pub path: str = ""
@@ -55,14 +65,23 @@ pub struct State {
     pub hold: Hold = .None
     /// What is being typed, until Enter.
     pub draft: Option<str> = .None
+    /// The text and caret both fields show: the draft, or else what the active cell holds.
+    pub field: ui.TextField = ui.TextField {}
+    /// The sheet the draft is for, and how far that was scrolled. Another can show while cells are picked for a formula.
+    pub home: u64 = 0
+    pub home_top: u64 = 0
+    pub home_left: u64 = 0
+    pub pointed: Option<Pointed> = .None
+    /// Whether suggestions show, which one is picked, and whether the arrows picked it.
+    pub is_hinting: bool = false
+    pub hint: u64 = 0
+    pub has_stepped: bool = false
     /// Whether it is typed in the bar and not in the cell.
     pub in_bar: bool = false
     /// How far each field has slid to show its caret.
     pub bar_slid: f32 = 0.0
     pub cell_slid: f32 = 0.0
-    /// The formula before the cells being pointed at, and where pointing began.
-    pub before: str = ""
-    pub from: Slot = Slot {}
+    pub bar_x: f32 = 0.0
     pub widths: Vec<f32> = []
     pub totals: str = ""
     pub note: str = ""
@@ -113,8 +132,63 @@ pub fn State.show_sheet(mut s: State, i: u64) {
     s.active = Slot {}
     s.head = Slot {}
     s.draft = .None
+    s.pointed = .None
     s.measure()
     s.total()
+}
+
+/// Whether another sheet shows than the one being typed on.
+pub fn State.is_away(s: State) -> bool { s.draft is .Some(_) && s.sheet != s.home }
+
+/// Shows a sheet without leaving the formula being typed.
+priv fn State.look_at(mut s: State, i: u64) {
+    if i >= s.model.book.sheets.len() || i == s.sheet { return }
+    if s.sheet == s.home { s.home_top = s.top; s.home_left = s.left }
+    s.sheet = i
+    s.top = if i == s.home { s.home_top } else { 0 }
+    s.left = if i == s.home { s.home_left } else { 0 }
+    s.measure()
+}
+
+/// Keeps the fields on the draft, or on what the active cell holds.
+priv fn State.settle(mut s: State) {
+    if s.is_busy { return }
+    let text = if s.draft is .Some(own) { own.clone() } else { s.model.text(s.sheet, s.active.row, s.active.column) }
+    if s.field.value != ui.field_single_line(text) { s.field.set(text) }
+}
+
+/// Puts text in the draft in place of some of it.
+priv fn State.put(mut s: State, from: u64, to: u64, text: str) {
+    s.field.select(from, to)
+    let _ = s.field.paste(text)
+    s.draft = .Some(s.field.value.clone())
+    s.note = ""
+}
+
+pub fn State.hints(s: State) -> Vec<sheets.core.Hint> {
+    if !s.is_hinting || !(s.draft is .Some(_)) || !s.field.selection.empty() { return [] }
+    sheets.core.hints(s.field.value, s.field.selection.caret, [one.name.clone() for one in s.model.book.sheets], s.home)
+}
+
+/// Puts a suggestion in. A sheet also shows, so its cells can be pointed at.
+priv fn State.take_hint(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) {
+    let all = s.hints()
+    if i >= all.len() { return }
+    let caret = s.field.selection.caret
+    let text = all[i].text.clone()
+    // The bracket may be there already.
+    if text.ends_with("(") && caret < s.field.value.len() { if s.field.value.byte(caret) == '(' { text = all[i].name.clone() } }
+    s.put(all[i].from, caret, text)
+    s.is_hinting = false
+    if all[i].sheet is .Some(sheet) { s.look_at(sheet) }
+    cmds.focus(s.edit_id())
+}
+
+/// Whether Enter takes the suggestion. A word that already means a cell is left alone unless the arrows picked something.
+priv fn State.enter_takes(s: State) -> bool {
+    let all = s.hints()
+    if all.is_empty() { return false }
+    s.has_stepped || !sheets.core.is_cell(s.field.value[all[0].from..s.field.selection.caret].clone())
 }
 
 /// The sum, average and count of what is selected.
@@ -177,15 +251,22 @@ pub fn State.edit(mut s: State, move edit: Edit) {
     s.jobs.push(.Edit { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, edit: move edit })
 }
 
+priv fn trouble(text: str) -> str { try { let _ = sheets.core.parse(text)?; "" } catch { sheets.core.BadFormula { why, .. } => why.clone() } }
+
 /// Applies what was typed. False when it can't be used, and then it stays open.
 priv fn State.apply(mut s: State) -> bool {
     let .Some(text) = s.draft.clone() else { return true }
     if s.is_busy { return false }
     if text.len() > 1 && text.starts_with("=") {
-        let why = try { let _ = sheets.core.parse(text)?; "" } catch { sheets.core.BadFormula { why, .. } => why.clone() }
-        if !why.is_empty() { s.note = why; return false }
+        let why = trouble(text)
+        // Brackets left open at the end are closed.
+        let closed = text.clone()
+        for _ in 0..20u64 { if trouble(closed) != "Missing )" { break }; closed.push(")") }
+        if trouble(closed).is_empty() { text = move closed } else { s.note = why; return false }
     }
+    s.look_at(s.home)
     s.draft = .None
+    s.pointed = .None
     if text != s.model.text(s.sheet, s.active.row, s.active.column) { s.edit(.Set { row: s.active.row, column: s.active.column, text }) }
     true
 }
@@ -194,17 +275,21 @@ priv fn State.apply(mut s: State) -> bool {
 priv fn State.begin(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
     s.note = ""
     s.head = s.active
+    s.home = s.sheet
+    s.field.set(text)
     s.draft = .Some(move text)
     s.in_bar = false
+    s.is_hinting = false
+    s.pointed = .None
     cmds.after(std.time.millis(20), .FocusEdit)
 }
 
 /// The field being typed in. A cell scrolled out of sight leaves only the bar.
-priv fn State.edit_id(s: State) -> ui.Id { if s.in_bar || s.active.row < s.top || s.active.column < s.left { field_id() } else { cell_id() } }
+priv fn State.edit_id(s: State) -> ui.Id { if s.in_bar || s.is_away() || s.active.row < s.top || s.active.column < s.left { field_id() } else { cell_id() } }
 
 /// Where the active cell is in the grid, unless it is scrolled away.
 pub fn State.cell_spot(s: State, w: f32, h: f32) -> Option<nako.ui.Spot> {
-    if s.active.row < s.top || s.active.column < s.left { return .None }
+    if s.is_away() || s.active.row < s.top || s.active.column < s.left { return .None }
     let y = HEAD_H + (s.active.row - s.top).to_f32() * ROW_H
     let x = SIDE_W
     for j in s.left..s.active.column { x += s.width(j); if x >= w { return .None } }
@@ -238,6 +323,9 @@ priv fn State.drag_bar(mut s: State, at: Point) {
     s.top = (share * (s.row_room() - 1).to_f64()).to_u64()
 }
 
+/// The cell nearest a point, for one over the headings too.
+priv fn State.nearest(s: State, at: Point) -> Slot { s.slot_at(Point { x: std.f32.max(at.x, SIDE_W), y: std.f32.max(at.y, HEAD_H), ..at }) ?? Slot {} }
+
 /// Whether a click puts a cell's name in the formula: after an operator, a bracket or a comma.
 priv fn takes_cell(text: str) -> bool {
     let own = text.trim()
@@ -246,28 +334,89 @@ priv fn takes_cell(text: str) -> bool {
     for mark in std.bytes.of_str("=+-*/^&(,<>") { if c == mark { return true } }
     false
 }
+
+/// Where the sheet name that ends in a `!` at the end of a text starts.
+priv fn sheet_start(text: str) -> u64 {
+    let i = text.len() - 1
+    if i > 0 && text.byte(i - 1) == '\'' {
+        i -= 1
+        while i > 0 {
+            i -= 1
+            if text.byte(i) != '\'' { continue }
+            // A doubled quote is part of the name.
+            if i > 0 && text.byte(i - 1) == '\'' { i -= 1 } else { return i }
+        }
+        return 0
+    }
+    while i > 0 && !takes_cell(text[0..i].clone()) { i -= 1; while i > 0 && !text.is_char_boundary(i) { i -= 1 } }
+    i
+}
+
+/// Writes the cells from where pointing began up to `to`.
 priv fn State.point(mut s: State, to: Slot) {
-    s.draft = .Some(if to == s.from { "${s.before}${slot_name(to)}" } else {
-        let (a, b) = (s.from, to)
-        "${s.before}${slot_name(Slot { row: std.num.min(a.row, b.row), column: std.num.min(a.column, b.column) })}:${slot_name(Slot { row: std.num.max(a.row, b.row), column: std.num.max(a.column, b.column) })}"
-    })
+    let .Some(p) = s.pointed else { return }
+    let (a, b) = (p.from, to)
+    let first = Slot { row: std.num.min(a.row, b.row), column: std.num.min(a.column, b.column) }
+    let last = Slot { row: std.num.max(a.row, b.row), column: std.num.max(a.column, b.column) }
+    let cells = match p.reach {
+        .Cells => if first == last { slot_name(first) } else { "${slot_name(first)}:${slot_name(last)}" },
+        .Columns => "${sheets.core.column_name(first.column)}:${sheets.core.column_name(last.column)}",
+        .Rows => "${first.row + 1}:${last.row + 1}",
+    }
+    let text = if p.sheet == s.home { cells } else { "${sheets.core.sheet_prefix(s.model.book.sheets[p.sheet].name)}$cells" }
+    s.put(p.at, p.end, text)
+    s.pointed = .Some(Pointed { end: p.at + text.len(), ..p })
+}
+
+/// The reference that ends at `end`, as something pointed at, when it is on the sheet that shows.
+priv fn State.pointed_at(s: State, text: str, end: u64) -> Option<Pointed> {
+    for one in sheets.core.references(text) {
+        if one.to != end { continue }
+        let a = one.area
+        let sheet = s.home
+        if !a.sheet.is_empty() { sheet = s.model.book.sheets.find_index({ x => sheets.core.upper(x.name) == sheets.core.upper(a.sheet) }) ?? return .None }
+        if sheet != s.sheet { return .None }
+        let reach: Reach = if a.bottom == sheets.core.OPEN_END { .Columns } else if a.right == sheets.core.OPEN_END { .Rows } else { .Cells }
+        return .Some(Pointed { at: one.from, end, from: Slot { row: a.top, column: a.left }, sheet, reach })
+    }
+    .None
+}
+
+/// Starts pointing at cells for the formula being typed. False when a press there isn't for it.
+priv fn State.start_pointing(mut s: State, at: Point, extends: bool) -> bool {
+    let text = s.field.value.clone()
+    if !(s.draft is .Some(_)) || !text.starts_with("=") || (at.x < SIDE_W && at.y < HEAD_H) { return false }
+    let reach: Reach = if at.y < HEAD_H { .Columns } else if at.x < SIDE_W { .Rows } else { .Cells }
+    let to = s.nearest(at)
+    let (lo, hi) = (s.field.selection.start(), s.field.selection.end())
+    let before = text[0..lo].clone()
+    let is_open = before.ends_with(":")
+    // With Shift, or after a colon, the reference there stretches to the press.
+    let had: Option<Pointed> = if is_open { s.pointed_at(text[0..lo - 1].clone(), lo - 1) } else if !extends { .None } else if s.pointed is .Some(_) { s.pointed } else { s.pointed_at(before, lo) }
+    if had is .Some(p) {
+        if p.reach == reach && p.sheet == s.sheet { s.pointed = .Some(Pointed { end: hi, ..p }); s.hold = .Pointing; s.point(to); return true }
+        if is_open { return false }
+    }
+    let (from, end) = (lo, hi)
+    // Pointing somewhere else changes what was just pointed at.
+    if s.pointed is .Some(p) { from = p.at; end = p.end } else if before.ends_with("!") { from = sheet_start(before) } else if !takes_cell(before) { return false }
+    s.pointed = .Some(Pointed { at: from, end, from: to, sheet: s.sheet, reach })
+    s.hold = .Pointing
+    s.point(to)
+    true
 }
 
 priv fn State.press(mut s: State, at: Point, clicks: u32, extends: bool, mut cmds: ui.Cmds<Msg>) {
     if at.x >= at.w - BAR_W && at.y >= HEAD_H { s.hold = .Bar; s.drag_bar(at); return }
-    let typing: str = if s.draft is .Some(own) { own.clone() } else { "" }
-    if s.draft is .Some(_) && takes_cell(typing) {
-        // A press on a heading takes the whole column.
-        if at.y < HEAD_H && at.x >= SIDE_W {
-            if s.slot_at(Point { y: HEAD_H, ..at }) is .Some(to) { let name = sheets.core.column_name(to.column); s.draft = .Some("$typing$name:$name") }
-        } else if s.slot_at(at) is .Some(to) { s.before = typing; s.from = to; s.hold = .Pointing; s.point(to) }
-        cmds.focus(s.edit_id())
-        return
-    }
+    s.is_hinting = false
+    if s.start_pointing(at, extends) { cmds.focus(s.edit_id()); return }
+    let was_away = s.is_away()
     if !s.apply() { cmds.focus(s.edit_id()); return }
+    // The press was on a sheet that no longer shows.
+    if was_away { cmds.focus(grid_id()); return }
     s.note = ""
     if at.y < HEAD_H || at.x < SIDE_W {
-        let to = s.slot_at(Point { x: std.f32.max(at.x, SIDE_W), y: std.f32.max(at.y, HEAD_H), ..at }) ?? Slot {}
+        let to = s.nearest(at)
         let (last, wide) = (std.num.max(s.rows(), 1) - 1, std.num.max(s.columns(), 1) - 1)
         if at.x < SIDE_W && at.y < HEAD_H { s.active = Slot {}; s.head = Slot { row: last, column: wide } } else if at.y < HEAD_H { s.active = Slot { row: 0, column: if extends { s.active.column } else { to.column } }; s.head = Slot { row: last, column: to.column } } else { s.active = Slot { row: if extends { s.active.row } else { to.row }, column: 0 }; s.head = Slot { row: to.row, column: wide } }
         s.total()
@@ -346,7 +495,10 @@ priv fn State.take_copy(mut s: State) {
 pub fn State.paste(mut s: State, text: str) {
     let b = s.block()
     s.edit(.Paste { row: b.top, column: b.left, rows: nako.ui.from_clipboard(text) })
+    s.settle()
 }
+
+priv fn State.start_hints(mut s: State) { s.is_hinting = true; s.hint = 0; s.has_stepped = false }
 
 pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // The book is away while something slow is done to it.
@@ -356,7 +508,11 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Drag(at) => match s.hold {
             .None => (),
             .Bar => s.drag_bar(at),
-            .Pointing => if s.slot_at(at) is .Some(to) { s.point(to) },
+            .Pointing => {
+                let to = s.nearest(at)
+                if at.y > at.h - 8.0 && to.row + 1 < s.row_room() { s.top += 1 }
+                s.point(to)
+            },
             .Cells => if s.slot_at(at) is .Some(to) {
                 if at.y > at.h - 8.0 && to.row + 1 < s.row_room() { s.top += 1 }
                 if to != s.head { s.head = to; if s.rows() < MANY { s.total() } else { s.totals = "" } }
@@ -374,20 +530,32 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Key { key, mods, at } => s.key(key, mods, at, mut cmds),
         // More can be typed before the field has the keyboard.
-        .Type(text) => { let own: str = if s.draft is .Some(had) { "$had$text" } else { text.clone() }; s.begin(move own, mut cmds) },
-        .Typed { text, in_bar } => { s.note = ""; s.head = s.active; s.draft = .Some(text.clone()); s.in_bar = in_bar },
+        .Type(text) => {
+            if s.draft is .Some(_) { let own = s.field.selection; s.put(own.start(), own.end(), text); s.pointed = .None; cmds.focus(s.edit_id()) } else { s.begin(text.clone(), mut cmds) }
+            s.start_hints()
+        },
+        .Typed { change, in_bar } => if s.field.apply_change(change) is .Changed {
+            if s.draft is .None { s.home = s.sheet; s.head = s.active }
+            s.note = ""
+            s.draft = .Some(s.field.value.clone())
+            s.in_bar = in_bar
+            s.pointed = .None
+            s.start_hints()
+        },
+        .Step(is_up) => { let n = s.hints().len(); if n > 0 { s.hint = if is_up { (s.hint + n - 1) % n } else { (s.hint + 1) % n }; s.has_stepped = true } },
+        .Take(i) => s.take_hint(i, mut cmds),
         .FocusEdit => if s.draft is .Some(_) { cmds.focus(s.edit_id()) },
-        .Next => if s.apply() {
+        .Next => if !s.hints().is_empty() { s.take_hint(s.hint, mut cmds) } else if s.apply() {
             if s.active.column + 1 < s.column_room() { s.active.column += 1 }
             s.head = s.active
             cmds.focus(grid_id())
         },
-        .Enter => if s.apply() {
+        .Enter => if s.enter_takes() { s.take_hint(s.hint, mut cmds) } else if s.apply() {
             if s.active.row + 1 < s.row_room() { s.active.row += 1 }
             s.head = s.active
             cmds.focus(grid_id())
         },
-        .Cancel => { s.draft = .None; s.note = ""; cmds.focus(grid_id()) },
+        .Cancel => if !s.hints().is_empty() { s.is_hinting = false } else { if s.is_away() { s.look_at(s.home) }; s.draft = .None; s.pointed = .None; s.note = ""; cmds.focus(grid_id()) },
         .Open => { s.is_busy = true; s.jobs.push(.Pick) },
         .Save => if s.apply() && !s.is_busy {
             s.is_busy = true
@@ -402,9 +570,11 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if last > b.top { s.edit(.Fill { row: b.top, last, left: b.left, right: b.right }) }
         },
         .Slide(by) => { s.slide += by },
-        .Sheet(i) => if s.apply() { s.show_sheet(i) },
+        // A formula goes on while another sheet shows.
+        .Sheet(i) => if s.draft is .Some(_) && s.field.value.starts_with("=") { s.is_hinting = false; s.look_at(i); cmds.focus(s.edit_id()) } else if s.apply() && !s.is_busy { s.show_sheet(i) },
         .Focus => cmds.focus(grid_id()),
     }
+    s.settle()
 }
 
 pub fn State.hear(mut s: State, move news: News) {
@@ -419,4 +589,5 @@ pub fn State.hear(mut s: State, move news: News) {
         .Opened { path, model } => { s.path = path; s.model = move model; s.note = ""; s.show_sheet(0) },
         .Back { model, note } => { s.model = move model; s.note = note; if s.widths.len() < s.columns() { s.measure() }; s.total() },
     }
+    s.settle()
 }
