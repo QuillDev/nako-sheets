@@ -1,4 +1,4 @@
-namespace sheets.desktop
+namespace sheets.app
 
 pub fn grid_id() -> ui.Id { ui.Id.root().child("root").child("grid") }
 pub fn field_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("formula") }

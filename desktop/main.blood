@@ -27,10 +27,10 @@ priv fn save(b: sheets.core.Book, sheet: u64, path: str) needs { std.sys.Fs } fa
     }
 }
 
-priv fn open(path: str) -> News needs { std.sys.Fs, std.sys.Clock } {
-    try { News.Opened { path: path.clone(), model: sheets.core.Model { book: sheets.core.open_file(path)?, now: today() } } } catch {
-        sheets.core.BadFile { why } => News.Failed(why.clone()),
-        std.sys.IoError { .. } => News.Failed("Can't open $path"),
+priv fn open(path: str) -> sheets.app.News needs { std.sys.Fs, std.sys.Clock } {
+    try { sheets.app.News.Opened { path: path.clone(), model: sheets.core.Model { book: sheets.core.open_file(path)?, now: today() } } } catch {
+        sheets.core.BadFile { why } => sheets.app.News.Failed(why.clone()),
+        std.sys.IoError { .. } => sheets.app.News.Failed("Can't open $path"),
     }
 }
 
@@ -41,15 +41,15 @@ priv fn today() -> f64 needs { std.sys.Clock } {
     (now.to_f64() / 1e9 + zone.to_f64()) / 86400.0 + 25569.0
 }
 
-priv fn answer(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, home: str) needs { nako.native.Mobile, nako.native.Dialogs, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>, home: str) needs { nako.native.Mobile, nako.native.Dialogs, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     while (try jobs.recv()).ok() is .Some(job) {
-        let said: News = match move job {
+        let said: sheets.app.News = match move job {
             .Pick => {
                 let picked = nako.native.pick(false)
                 if picked is .Some(paths) { if paths.is_empty() { .Nothing } else { open(paths[0]) } } else { .Failed("Can't show the file picker. Drop a file on the window instead.") }
             },
             .Open(path) => open(path),
-            .Edit { model, sheet, edit } => { let m = move model; m.now = today(); let note = make(mut m, sheet, edit); .Back { model: move m, note } },
+            .Edit { model, sheet, edit } => { let m = move model; m.now = today(); let note = sheets.app.make(mut m, sheet, edit); .Back { model: move m, note } },
             .Save { model, sheet, path } => {
                 let name = free_name(path, home)
                 let note = try { save(model.book, sheet, name)?; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }
@@ -60,18 +60,18 @@ priv fn answer(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, home: 
     }
 }
 
-priv fn run(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Clock } {
-    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, sheets.app.Msg>()
     defer r.close()
     r.set_idle_wait_ms(30)
-    let s = State { text: nako.native.text_sizes() }
+    let s = sheets.app.State { text: nako.native.text_sizes() }
     let args = std.os.args()
     if !args.is_empty() { s.is_busy = true; s.jobs.push(.Open(args[0].clone())) }
     loop {
         s.model.now = today()
         let going = r.next(mut s,
             { s, mut sh => sh.window_with(ui.app.MAIN, if s.path.is_empty() { "nako sheets" } else { s.path }, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1200.0, h: 800.0 }, min: .Some(ui.app.Size { w: 640.0, h: 360.0 }) } }) },
-            { _id, s, mut v => draw(s, mut v) },
+            { _id, s, mut v => sheets.app.draw(s, mut v) },
             { _id, mut s, move msg, mut c => s.on(msg, mut c) })
         if !going { return 0 }
         if !r.is_open(ui.app.MAIN) { return 2 }
@@ -92,9 +92,9 @@ priv fn run(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>) -> u8 nee
 }
 
 priv fn start() -> u8 needs { ui.WindowHost, nako.native.Mobile, nako.native.Dialogs, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let jobs: std.sync.Channel<sheets.app.Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
-    let news: std.sync.Channel<News> = std.sync.Channel.unbounded()
+    let news: std.sync.Channel<sheets.app.News> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move news)
     let home = std.sys.home_dir() ?? "."
     scope {

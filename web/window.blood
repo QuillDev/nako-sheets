@@ -1,0 +1,153 @@
+/// What the page calls. It hands over a file in pieces, and takes a saved one the same way.
+namespace sheets.web
+
+extern service Browser {
+    /// Asks for a file. The page answers with `sheets_start`.
+    fn pick() = "sheets_pick";
+    /// The next piece of the file being saved, and then its name.
+    fn piece(bytes: [u8]) = "sheets_piece";
+    fn saved(name: [u8]) = "sheets_saved";
+}
+
+/// A workbook is kept whole, since its list of parts is at the end.
+priv enum Load { None, New, Csv(sheets.core.CsvReader), Whole(Vec<u8>), Xlsx { raw: Vec<u8>, reader: sheets.core.XlsxReader } }
+priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0 }
+
+priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, load: Load = .None, size: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None }
+
+priv const ROWS: u64 = 100_000
+
+@export("native_open")
+pub fn open(w: f32, h: f32) -> u64 {
+    provide { nako.native.Window } {
+        let runner = ui.app.Runner.open<ui.app.Main, sheets.app.Msg>()
+        std.hot.box_new(Page { runner: move runner, state: sheets.app.State { text: nako.native.text_sizes() }, w, h })
+    }
+}
+
+/// `now` is the time here as a date.
+@export("native_turn")
+pub fn turn(id: u64, w: f32, h: f32, now: f64) -> u32 {
+    provide { nako.native.Window, Browser } { std.hot.with_box_mut<Page, u32>(id) { mut p => p.turn(w, h, now) } }
+}
+
+fn Page.turn(mut p: Page, w: f32, h: f32, now: f64) -> u32 needs { ui.WindowHost, Browser } {
+    if p.w != w || p.h != h { p.w = w; p.h = h; p.runner.invalidate_all() }
+    if !p.state.is_busy { p.state.model.now = now }
+    let going = p.runner.next(mut p.state,
+        { _s, mut sh => sh.window(ui.app.MAIN, "nako sheets", w, h) },
+        { _, s, mut v => sheets.app.draw(s, mut v) },
+        { _, mut s, move msg, mut c => s.on(msg, mut c) })
+    if !going { return 0 }
+    let changed = false
+    let _ = p.runner.with_window(ui.app.MAIN) { mut sh =>
+        if p.state.copies is .Some(text) { let _ = sh.clipboard_write(text); p.state.copies = .None }
+        if p.state.wants_paste { p.state.wants_paste = false; changed = true; if sh.clipboard_read() is .Some(text) { p.state.paste(text) } }
+    }
+    for job in move std.mem.replace(mut p.state.jobs, []) { p.todo.push(move job); p.rests = 3; changed = true }
+    // Slow work waits until the window has said it is working.
+    if p.rests > 0 { p.rests -= 1 } else if p.work(now) { changed = true }
+    p.runner.set_idle_wait_ms(if p.state.is_busy { 1 } else { 30 })
+    if changed { p.runner.invalidate_all() }
+    1
+}
+
+/// Takes the book back and puts the keyboard on the cells.
+fn Page.hear(mut p: Page, move news: sheets.app.News) needs { ui.WindowHost } {
+    p.state.hear(move news)
+    let _ = p.runner.send(mut p.state, ui.app.MAIN, .Focus) { mut s, move msg, mut c => s.on(msg, mut c) }
+    p.runner.invalidate_all()
+}
+
+/// Does the next bit of slow work. False when there is none.
+fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
+    if move std.mem.replace(mut p.saving, .None) is .Some(s) {
+        let rows = s.model.book.sheets[s.sheet].rows
+        let to = std.num.min(s.at + ROWS, rows)
+        let out = std.bytes.Bytes.new()
+        s.model.book.write_csv(s.sheet, s.at, to, mut out)
+        Browser.piece(out.view_of())
+        s.at = to
+        if to < rows { p.saving = .Some(move s); return true }
+        let name = "${stem(if p.name.is_empty() { "sheet" } else { p.name })} edited.csv"
+        Browser.saved(std.bytes.of_str(name))
+        let Saving { model, .. } = move s
+        p.hear(.Back { model: move model, note: "Saved $name" })
+        return true
+    }
+    p.todo.reverse()
+    let next = (try p.todo.pop()).ok()
+    p.todo.reverse()
+    let .Some(job) = move next else { return false }
+    match move job {
+        // The page starts a load once a file is picked. Until then nothing is going on.
+        .Pick => { Browser.pick(); p.hear(.Nothing) },
+        .Open(_) => p.hear(.Nothing),
+        .Edit { model, sheet, edit } => { let m = move model; m.now = now; let note = sheets.app.make(mut m, sheet, edit); p.hear(.Back { model: move m, note }) },
+        .Save { model, sheet, .. } => { p.saving = .Some(Saving { model: move model, sheet }) },
+    }
+    true
+}
+
+priv fn stem(name: str) -> str {
+    let i = name.len()
+    while i > 1 { i -= 1; if name.byte(i) == '.' { return name[0..i].clone() } }
+    name.clone()
+}
+
+/// A file is coming. 0 when something else is still going on.
+@export("sheets_start")
+pub fn start(id: u64, name: [u8], size: f64) -> u32 {
+    std.hot.with_box_mut<Page, u32>(id) { mut p =>
+        if p.state.is_busy { return 0 }
+        p.state.is_busy = true
+        // Two giant books don't fit in one tab.
+        if p.state.rows() > 200_000 { p.state.model = blank(); p.state.show_sheet(0) }
+        p.name = std.text.from_utf8_lossy(name)
+        p.size = size.to_u64()
+        p.load = .New
+        p.runner.invalidate_all()
+        1
+    }
+}
+priv fn blank() -> sheets.core.Model { sheets.core.Model { book: sheets.core.Book { sheets: [sheets.core.Sheet {}] } } }
+
+@export("sheets_feed")
+pub fn feed(id: u64, b: [u8]) {
+    let _ = std.hot.with_box_mut<Page, u32>(id) { mut p =>
+        if p.load is .New { p.load = if b.len() > 3 && b[0] == 'P' && b[1] == 'K' { .Whole(Vec.with_capacity<u8>(p.size)) } else { .Csv(sheets.core.CsvReader {}) } }
+        p.load = match move std.mem.replace(mut p.load, .None) {
+            .Csv(reader) => { let r = move reader; r.feed(b, false); .Csv(move r) },
+            .Whole(raw) => { let r = move raw; r.append_copy(b.to_vec()); .Whole(move r) },
+            other => move other,
+        }
+        1
+    }
+}
+
+/// Goes on once the whole file is handed over. 0 when it is open, or can't be.
+@export("sheets_step")
+pub fn step(id: u64) -> u32 {
+    provide { nako.native.Window } { std.hot.with_box_mut<Page, u32>(id) { mut p => p.finish() } }
+}
+
+fn Page.finish(mut p: Page) -> u32 needs { ui.WindowHost } {
+    let path = p.name.clone()
+    match move std.mem.replace(mut p.load, .None) {
+        .Csv(reader) => { let r = move reader; r.feed([], true); p.hear(.Opened { path, model: sheets.core.Model { book: r.book() } }) },
+        .Whole(raw) => {
+            let opened = try sheets.core.XlsxReader.open(raw)
+            if move opened is .Ok(reader) { p.load = .Xlsx { raw: move raw, reader: move reader }; return 1 }
+            p.hear(.Failed("Can't read this file"))
+        },
+        .Xlsx { raw, reader } => {
+            let r = move reader
+            let (more, why) = try { (r.step(raw)?, "") } catch { sheets.core.BadFile { why } => (false, why.clone()) }
+            if more { p.load = .Xlsx { raw: move raw, reader: move r }; return 1 }
+            if why.is_empty() { p.hear(.Opened { path, model: sheets.core.Model { book: r.book() } }) } else { p.hear(.Failed(why)) }
+        },
+        // An empty file is an empty sheet.
+        _ => p.hear(.Opened { path, model: blank() }),
+    }
+    0
+}

@@ -7,15 +7,42 @@ priv fn mark_of(b: [u8]) -> u8 {
     ','
 }
 
+/// Reads a file handed over in pieces. `held` is a cell cut off at the end of the last one.
+pub struct CsvReader { sheet: Sheet = Sheet {}, texts: Texts = Texts {}, held: Vec<u8> = [], mark: u8 = 0, row: u64 = 0, column: u64 = 0 }
+
+pub fn CsvReader.feed(mut r: CsvReader, b: [u8], is_last: bool) {
+    if r.held.is_empty() {
+        let read = r.cells(b, is_last)
+        r.held = b[read..].to_vec()
+        return
+    }
+    let all = std.mem.take(mut r.held)
+    all.append_copy(b.to_vec())
+    let read = r.cells(all, is_last)
+    r.held = all.view_of()[read..].to_vec()
+}
+
+pub fn CsvReader.book(mut r: CsvReader) -> Book { Book { sheets: [std.mem.replace(mut r.sheet, Sheet {})], texts: std.mem.replace(mut r.texts, Texts {}) } }
+
 pub fn read_csv(b: [u8], name: str) -> Book {
-    let book = Book {}
-    let s = Sheet { name: name.clone() }
-    let mark = mark_of(b)
-    let (i, n, row, column) = (0u64, b.len(), 0u64, 0u64)
-    if n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { i = 3 }
+    let r = CsvReader { sheet: Sheet { name: name.clone() } }
+    r.feed(b, true)
+    r.book()
+}
+
+/// Reads whole cells and returns how far it got.
+priv fn CsvReader.cells(mut r: CsvReader, b: [u8], is_last: bool) -> u64 {
+    let (i, n) = (0u64, b.len())
+    if r.mark == 0 {
+        r.mark = mark_of(b)
+        if n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { i = 3 }
+    }
+    let mark = r.mark
     let joined = std.bytes.Bytes.new()
     while i < n {
-        if b[i] == '"' {
+        let start = i
+        let is_quoted = b[i] == '"'
+        if is_quoted {
             joined.clear()
             i += 1
             while i < n {
@@ -26,23 +53,21 @@ pub fn read_csv(b: [u8], name: str) -> Book {
                 if i < n && b[i] == '"' { joined.push_byte('"'); i += 1 } else { break }
             }
             i = std.num.min(i, n)
-            // Anything after the closing quote still belongs to the cell.
-            let from = i
-            while i < n && b[i] != mark && b[i] != '\n' && b[i] != '\r' { i += 1 }
-            joined.push_bytes(b[from..i])
-            put_text(mut s, mut book.texts, row, column, joined.view_of())
-        } else {
-            let from = i
-            while i < n && b[i] != mark && b[i] != '\n' && b[i] != '\r' { i += 1 }
-            put_text(mut s, mut book.texts, row, column, b[from..i])
         }
+        // Anything after a closing quote still belongs to the cell.
+        let from = i
+        while i < n && b[i] != mark && b[i] != '\n' && b[i] != '\r' { i += 1 }
+        if !is_last && (i >= n || (b[i] == '\r' && i + 1 >= n)) { return start }
+        if is_quoted {
+            joined.push_bytes(b[from..i])
+            put_text(mut r.sheet, mut r.texts, r.row, r.column, joined.view_of())
+        } else { put_text(mut r.sheet, mut r.texts, r.row, r.column, b[from..i]) }
         if i >= n { break }
-        if b[i] == mark { column += 1; i += 1; continue }
+        if b[i] == mark { r.column += 1; i += 1; continue }
         if b[i] == '\r' && i + 1 < n && b[i + 1] == '\n' { i += 1 }
         i += 1
-        row += 1
-        column = 0
+        r.row += 1
+        r.column = 0
     }
-    book.sheets.push(move s)
-    book
+    n
 }

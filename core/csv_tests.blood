@@ -1,0 +1,20 @@
+namespace sheets.core
+
+test "a file cut anywhere reads the same as the whole" {
+    let text = "a,\"b\"\"c\",1\r\n\"x\ny\",,2024-01-31\r\nlast,\"q\"z,4"
+    let b = std.bytes.of_str(text)
+    let want = std.bytes.Bytes.new()
+    read_csv(b, "").write_csv(0, 0, 3, mut want)
+    for cut in 0..b.len() {
+        for size in 1..4u64 {
+            let r = CsvReader {}
+            r.feed(b.view_of()[0..cut], false)
+            let at = cut
+            while at < b.len() { let to = std.num.min(at + size, b.len()); r.feed(b.view_of()[at..to], false); at = to }
+            r.feed([], true)
+            let got = std.bytes.Bytes.new()
+            r.book().write_csv(0, 0, 3, mut got)
+            assert got.to_str()? == want.to_str()?
+        }
+    }
+}

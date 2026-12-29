@@ -1,4 +1,4 @@
-namespace sheets.desktop
+namespace sheets.app
 
 /// Where the pointer is in the grid, and the grid's size.
 @derive(Copy)

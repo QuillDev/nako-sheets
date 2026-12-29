@@ -1,0 +1,12 @@
+/// The spreadsheet in a browser, driven one turn at a time by the page.
+Package {
+    name: "sheets.web"
+    ffi: Ffi { symbols: ["native_open", "native_turn", "sheets_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+    deps: [
+        Dep { name: "sheets.core" }
+        Dep { name: "sheets.app", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
+    ]
+}

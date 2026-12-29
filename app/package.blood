@@ -1,0 +1,9 @@
+/// The spreadsheet's screens, the same on a desktop and in a browser.
+Package {
+    name: "sheets.app"
+    deps: [
+        Dep { name: "sheets.core" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "nako.ui", allow_ffi: true }
+    ]
+}

@@ -239,28 +239,23 @@ priv fn is_date_look(look: str) -> bool {
     false
 }
 
-pub fn read_xlsx(b: [u8]) -> Book fails { BadFile } {
-    let files = packed(b)?
-    let book = Book {}
-    let l = Loading {}
-    let list = part(b, files, "xl/workbook.xml")?
+/// A part of the file still to read: the shared texts, or a sheet by name.
+struct Piece { file: u64, name: str, is_shared: bool = false }
+
+/// Reads a workbook a few megabytes at a time. Every call takes the same file.
+pub struct XlsxReader { book: Book = Book {}, files: Vec<Packed> = [], parts: Vec<Piece> = [], at: u64 = 0, l: Loading = Loading {}, sheet: Sheet = Sheet {}, z: Inflate = Inflate {}, read: u64 = 0 }
+
+pub fn XlsxReader.open(b: [u8]) -> XlsxReader fails { BadFile } {
+    let r = XlsxReader { files: packed(b)? }
+    let list = part(b, r.files, "xl/workbook.xml")?
     if list.is_empty() { fail BadFile { why: "This isn't an xlsx file" } }
-    let links = part(b, files, "xl/_rels/workbook.xml.rels")?
-    l.dates = dates_in(part(b, files, "xl/styles.xml")?)
+    let links = part(b, r.files, "xl/_rels/workbook.xml.rels")?
+    r.l.dates = dates_in(part(b, r.files, "xl/styles.xml")?)
     // Old Mac workbooks count days from 1904.
     let is_1904 = find(list, 0, b"date1904=\"1\"") < list.len() || find(list, 0, b"date1904=\"true\"") < list.len()
     if is_1904 { fail BadFile { why: "This workbook counts dates from 1904, which this can't read yet" } }
-    for f in files {
-        if f.path != "xl/sharedStrings.xml" { continue }
-        let input = b[f.from..f.from + f.size]
-        if !f.is_deflated { let _ = shared_in(input, 0, mut l, mut book.texts); break }
-        let (z, read, going) = (Inflate {}, 0u64, true)
-        while going {
-            going = z.more(input, z.out.len() + PIECE)?
-            read = shared_in(z.out, read, mut l, mut book.texts)
-            read = z.drop(read)
-        }
-    }
+    for k in 0..r.files.len() { if r.files[k].path == "xl/sharedStrings.xml" { r.parts.push(Piece { file: k, name: "", is_shared: true }) } }
+    let sheets: u64 = 0
     let i = find(list, 0, b"<sheet ")
     while i < list.len() {
         let end = find(list, i, b">")
@@ -277,22 +272,42 @@ pub fn read_xlsx(b: [u8]) -> Book fails { BadFile } {
         }
         path = if path.starts_with("/") { path[1..].clone() } else { "xl/$path" }
         if !path.contains("worksheets/") { continue }
-        let s = Sheet { name: move name }
-        l.row = 0
-        l.column = 0
-        for f in files {
-            if f.path != path { continue }
-            let input = b[f.from..f.from + f.size]
-            if !f.is_deflated { let _ = cells_in(input, 0, mut l, mut s, mut book.texts)?; break }
-            let (z, read, going) = (Inflate {}, 0u64, true)
-            while going {
-                going = z.more(input, z.out.len() + PIECE)?
-                read = cells_in(z.out, read, mut l, mut s, mut book.texts)?
-                read = z.drop(read)
-            }
-        }
-        book.sheets.push(move s)
+        let file = r.files.find_index({ f => f.path == path }) ?? fail BadFile { why: "The file is damaged" }
+        r.parts.push(Piece { file, name: move name })
+        sheets += 1
     }
-    if book.sheets.is_empty() { fail BadFile { why: "This workbook has no sheets" } }
-    book
+    if sheets == 0 { fail BadFile { why: "This workbook has no sheets" } }
+    r
+}
+
+/// Reads the next piece. False once everything is read.
+pub fn XlsxReader.step(mut r: XlsxReader, b: [u8]) -> bool fails { BadFile } {
+    if r.at >= r.parts.len() { return false }
+    let (file, is_shared) = (r.parts[r.at].file, r.parts[r.at].is_shared)
+    let input = b[r.files[file].from..r.files[file].from + r.files[file].size]
+    let going = false
+    if r.files[file].is_deflated {
+        going = r.z.more(input, r.z.out.len() + PIECE)?
+        r.read = if is_shared { shared_in(r.z.out, r.read, mut r.l, mut r.book.texts) } else { cells_in(r.z.out, r.read, mut r.l, mut r.sheet, mut r.book.texts)? }
+        r.read = r.z.drop(r.read)
+    } else if is_shared { let _ = shared_in(input, 0, mut r.l, mut r.book.texts) } else { let _ = cells_in(input, 0, mut r.l, mut r.sheet, mut r.book.texts)? }
+    if going { return true }
+    if !is_shared {
+        r.sheet.name = r.parts[r.at].name.clone()
+        r.book.sheets.push(std.mem.replace(mut r.sheet, Sheet {}))
+    }
+    r.at += 1
+    r.z = Inflate {}
+    r.read = 0
+    r.l.row = 0
+    r.l.column = 0
+    r.at < r.parts.len()
+}
+
+pub fn XlsxReader.book(mut r: XlsxReader) -> Book { std.mem.replace(mut r.book, Book {}) }
+
+pub fn read_xlsx(b: [u8]) -> Book fails { BadFile } {
+    let r = XlsxReader.open(b)?
+    while r.step(b)? {}
+    r.book()
 }

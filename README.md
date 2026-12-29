@@ -10,3 +10,5 @@ build/nako-sheets FILE.xlsx
 ```
 
 `blood build sheets.cli.main -o build/sheets` makes a command line version: `build/sheets FILE.csv '=SUM(F:F)'`.
+
+`web/build.sh` makes the browser version as a static site in `build/web`. Files are read in the browser and never uploaded.

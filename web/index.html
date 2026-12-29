@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nako sheets</title>
+<style>
+  body { margin: 0; background: #0a0a0a; color: white; font: 14px system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  textarea { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
+  p { margin: 24px; }
+</style>
+<canvas></canvas>
+<textarea tabindex="-1" inputmode="none" aria-label="Keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+<input type="file" accept=".xlsx,.xlsm,.csv,.tsv,.txt" hidden>
+<p hidden></p>
+<script type="module">
+  import { createWindow } from './native.js'
+  const PIECE = 4 << 20, picker = document.querySelector('input')
+  let page, id, loading = false, pieces = []
+  function onError(error) {
+    console.error(error)
+    page?.stop()
+    document.querySelector('canvas').hidden = true
+    const note = document.querySelector('p')
+    note.textContent = loading ? 'This file needs more memory than a browser tab gets. Reload the page, or open it in the desktop app.' : `Something broke: ${error.message}. Reload the page.`
+    note.hidden = false
+  }
+  const memory = (p, n) => new Uint8Array(page.wasm.memory.buffer, p >>> 0, n >>> 0)
+  // The file stays on this computer. It is read here a piece at a time.
+  async function open(file) {
+    if (!file) return
+    const { wasm } = page
+    try {
+      const name = new TextEncoder().encode(file.name), at = wasm.blood_alloc(PIECE, 16) >>> 0
+      if (!at) throw Error('No memory')
+      memory(at, name.length).set(name)
+      if (!wasm.sheets_start(id, at, name.length, file.size)) return wasm.blood_free(at, PIECE)
+      loading = true
+      for (let from = 0; from < file.size; from += PIECE) {
+        const piece = new Uint8Array(await file.slice(from, from + PIECE).arrayBuffer())
+        memory(at, piece.length).set(piece)
+        wasm.sheets_feed(id, at, piece.length)
+      }
+      wasm.blood_free(at, PIECE)
+      while (wasm.sheets_step(id)) await new Promise(next => setTimeout(next))
+      document.title = file.name
+      loading = false
+      page.wake()
+    } catch (error) { onError(error) }
+  }
+  picker.addEventListener('change', () => { open(picker.files[0]); picker.value = '' })
+  const today = () => { const now = new Date(); return (now - now.getTimezoneOffset() * 60000) / 86400000 + 25569 }
+  try {
+    page = await createWindow({
+      onError,
+      addFiles: async files => { open(files[0]); return [] },
+      imports: {
+        sheets_pick: () => picker.click(),
+        sheets_piece: (p, n) => { pieces.push(new Blob([memory(p, n)])) },
+        sheets_saved(p, n) {
+          const link = document.createElement('a')
+          link.download = new TextDecoder().decode(memory(p, n))
+          link.href = URL.createObjectURL(new Blob(pieces, { type: 'text/csv' }))
+          pieces = []
+          link.click()
+          setTimeout(() => URL.revokeObjectURL(link.href), 60000)
+        },
+      },
+    })
+    id = page.wasm.native_open(innerWidth, innerHeight)
+    if (!id) throw Error('the window could not open')
+    page.run(() => page.wasm.native_turn(id, innerWidth, innerHeight, today()))
+  } catch (error) { onError(error) }
+</script>
+</html>
