@@ -165,3 +165,25 @@ test "it starts light, and switching keeps what is being typed" {
     s.tell(.Theme)
     assert !s.is_dark
 }
+
+priv fn face(s: State, row: u64, column: u64) -> str { s.model.book.face(s.sheet, row, column).whole() }
+
+test "a format goes on what is selected, is copied along, and leaves the values alone" {
+    let s = state()
+    s.click(0.0, 0.0)
+    s.click(0.0, 1.0, true)
+    s.tell(.Look("0.00%"))
+    s.tell(.Places(false))
+    assert face(s, 0, 0) == "100.0%" && face(s, 1, 0) == "400.0%" && face(s, 2, 0) == "7" && face(s, 0, 1) == "2"
+    s.copy_paste((4.0, 0.0), (4.0, 0.0))
+    assert face(s, 1, 4) == "400.0%"
+    s.click(5.0, 0.0)
+    s.tell(.Type("=A1+A2"))
+    s.tell(.Enter)
+    assert s.see(0, 5) == "5"
+    // Typing over a percent means percent.
+    s.click(0.0, 0.0)
+    s.tell(.Type("7"))
+    s.tell(.Enter)
+    assert face(s, 0, 0) == "7.0%" && s.see(0, 0) == "0.07"
+}

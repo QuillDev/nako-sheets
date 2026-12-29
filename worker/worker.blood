@@ -18,10 +18,10 @@ pub fn csv(b: [u8], mark: u32, is_last: u32) { provide { Helper } { give(sheets.
 @export("sheets_shared")
 pub fn shared(b: [u8]) { provide { Helper } { give(sheets.core.shared_part(b)) } }
 
-/// `dates` has a byte for each cell style, 1 for one that shows a date.
+/// `styles` has four bytes for each cell style.
 @export("sheets_cells")
-pub fn cells(b: [u8], dates: [u8]) {
+pub fn cells(b: [u8], styles: [u8]) {
     provide { Helper } {
-        match try sheets.core.cells_part(b, [d != 0 for d in dates]) { .Ok(p) => give(p), .Err(e) => Helper.bad(std.bytes.of_str(e.why)) }
+        match try sheets.core.cells_part(b, [std.bytes.load_u32_le(styles, i * 4) for i in 0..styles.len() / 4]) { .Ok(p) => give(p), .Err(e) => Helper.bad(std.bytes.of_str(e.why)) }
     }
 }

@@ -32,12 +32,18 @@ pub enum Msg {
     Focus
     /// Switches between light and dark.
     Theme
+    /// Opens the list of formats, or closes it.
+    Looks
+    /// Gives what is selected a format.
+    Look(str)
+    /// One more decimal, or one less.
+    Places(bool)
 }
 
 pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last: u64, left: u64, right: u64 }, Clear(sheets.core.Place), Paste { at: sheets.core.Place, rows: Vec<Vec<str>>, from: Option<Slot> } }
 
 /// What was last copied here: the text other apps get, and the cells with their formulas, the first of them at `from`.
-pub struct Clip { pub text: str, pub rows: Vec<Vec<str>>, pub from: Slot }
+pub struct Clip { pub text: str, pub rows: Vec<Vec<str>>, pub from: Slot, pub looks: Vec<Vec<u64>> }
 
 /// The book goes along with slow work and comes back when it is done.
 pub enum Job { Pick, Open(str), Edit { model: sheets.core.Model, sheet: u64, edit: Edit }, Save { model: sheets.core.Model, sheet: u64, path: str } }
@@ -60,6 +66,8 @@ pub struct State {
     pub model: sheets.core.Model = sheets.core.Model { book: sheets.core.Book { sheets: [sheets.core.Sheet {}] } }
     pub path: str = ""
     pub is_dark: bool = false
+    /// Whether the list of formats shows.
+    pub has_looks: bool = false
     pub sheet: u64 = 0
     /// The first row and column showing.
     pub top: u64 = 0
@@ -121,12 +129,15 @@ pub fn State.block(s: State) -> sheets.core.Place {
 }
 pub fn slot_name(at: Slot) -> str { "${sheets.core.column_name(at.column)}${at.row + 1}" }
 
+/// How wide a cell's face is, with a little between a sign at the left and the digits.
+pub fn State.face_width(s: State, f: sheets.core.Face) -> f32 { s.text.width(f.whole(), 0, 13.0) + s.text.width(f.tail, 0, 13.0) + (if f.left.is_empty() { 0.0 } else { 6.0 }) }
+
 /// Fits each column to its first rows.
 pub fn State.measure(mut s: State) {
     s.widths = []
     for j in 0..s.columns() {
         let most: f32 = 64.0
-        for i in 0..std.num.min(s.rows(), 60) { most = std.f32.max(most, s.text.width(s.model.book.shown(s.model.book.sheets[s.sheet].cell(i, j)), 0, 13.0) + 26.0) }
+        for i in 0..std.num.min(s.rows(), 60) { most = std.f32.max(most, s.face_width(s.model.book.face(s.sheet, i, j)) + 26.0) }
         s.widths.push(std.f32.min(most, 300.0))
     }
 }
@@ -207,6 +218,24 @@ pub fn State.total(mut s: State) {
     if t.count == 0 { s.totals = if t.filled > 0 { "Count ${nako.ui.digits(t.filled.to_f64(), 0, true)}" } else { "" }; return }
     let sum = t.sum.all()
     s.totals = "Sum ${nako.ui.digits(sum, 2, true)}   Average ${nako.ui.digits(sum / t.count.to_f64(), 2, true)}   Count ${nako.ui.digits(t.filled.to_f64(), 0, true)}"
+}
+
+/// The format of the active cell.
+pub fn State.look_now(s: State) -> str { if s.is_busy || s.sheet >= s.model.book.sheets.len() { sheets.core.GENERAL } else { s.model.book.looks[s.model.book.sheets[s.sheet].look(s.active.row, s.active.column)].clone() } }
+
+/// Formats what is selected. A whole column stays formatted below its data too.
+priv fn State.give_look(mut s: State, code: str) {
+    let b = s.block()
+    let look = s.model.book.look_of(code)
+    let bottom = if b.top == 0 && b.bottom > 0 && b.bottom + 1 >= s.rows() { std.u64.MAX } else { b.bottom }
+    for j in b.left..=b.right {
+        s.model.book.sheets[s.sheet].paint(j, b.top, bottom, look)
+        // Dollar signs and decimals can need more room.
+        if j >= s.widths.len() { continue }
+        let most = s.widths[j]
+        for i in b.top..std.num.min(b.bottom + 1, b.top + 60) { most = std.f32.max(most, s.face_width(s.model.book.face(s.sheet, i, j)) + 26.0) }
+        s.widths[j] = std.f32.max(s.widths[j], std.f32.min(most, 300.0))
+    }
 }
 
 /// Does an edit and works out what follows from it. Returns what went wrong. `went` hears how far it is.
@@ -307,7 +336,7 @@ priv fn State.apply(mut s: State) -> bool {
     s.look_at(s.home)
     s.draft = .None
     s.pointed = .None
-    if text != s.model.text(s.sheet, s.active.row, s.active.column) { s.edit(.Set { row: s.active.row, column: s.active.column, text }) }
+    if text != s.model.text(s.sheet, s.active.row, s.active.column) { text = s.model.meant(s.sheet, s.active.row, s.active.column, text); s.edit(.Set { row: s.active.row, column: s.active.column, text }) }
     true
 }
 
@@ -523,26 +552,45 @@ priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmd
 priv fn State.take_copy(mut s: State) {
     let b = s.block()
     if (b.bottom - b.top + 1) * (b.right - b.left + 1) > 1_000_000 { s.note = "That's too much to copy. Save it instead."; return }
-    let (rows, kept): (Vec<str>, Vec<Vec<str>>) = ([], [])
+    let (rows, kept, looks): (Vec<str>, Vec<Vec<str>>, Vec<Vec<u64>>) = ([], [], [])
     for i in b.top..=b.bottom {
         let own: Vec<str> = []
         for j in b.left..=b.right {
-            let text = s.model.book.shown(s.model.book.sheets[s.sheet].cell(i, j))
+            let text = s.model.book.face(s.sheet, i, j).whole()
             own.push(if text.contains("\t") || text.contains("\n") || text.contains("\"") { "\"${text.replace("\"", "\"\"")}\"" } else { text })
         }
         rows.push(std.text.join(own, "\t"))
         kept.push([s.model.text(s.sheet, i, j) for j in b.left..=b.right])
+        looks.push([s.model.book.sheets[s.sheet].look(i, j) for j in b.left..=b.right])
     }
     let text = std.text.join(rows, "\n")
-    s.clip = .Some(Clip { text: text.clone(), rows: kept, from: Slot { row: b.top, column: b.left } })
+    s.clip = .Some(Clip { text: text.clone(), rows: kept, from: Slot { row: b.top, column: b.left }, looks })
     s.copies = .Some(text)
+}
+
+/// Puts copied formats where the cells are about to go.
+priv fn State.paste_looks(mut s: State, b: sheets.core.Place, looks: Vec<Vec<u64>>) {
+    if s.is_busy || looks.is_empty() { return }
+    let (tall, wide) = (looks.len(), looks[0].len())
+    let (down, across) = (b.bottom - b.top + 1, b.right - b.left + 1)
+    if down % tall != 0 || across % wide != 0 { down = tall; across = wide }
+    if tall > 1 && down > tall && down * across > 1_000_000 { return }
+    for j in 0..across {
+        let i: u64 = 0
+        while i < down {
+            let (look, last) = (looks[i % tall][j % wide], i)
+            if tall == 1 { last = down - 1 } else { while last + 1 < down { if looks[(last + 1) % tall][j % wide] != look { break }; last += 1 } }
+            s.model.book.sheets[s.sheet].paint(b.left + j, b.top + i, b.top + last, look)
+            i = last + 1
+        }
+    }
 }
 
 pub fn State.paste(mut s: State, text: str) {
     let b = s.block()
     // What was copied here still has its formulas, unless something else was copied since.
     if s.clip is .Some(own) {
-        if own.text == text.replace("\r\n", "\n") { let (rows, from) = (own.rows.clone(), own.from); s.edit(.Paste { at: b, rows, from: .Some(from) }); s.settle(); return }
+        if own.text == text.replace("\r\n", "\n") { let (rows, from) = (own.rows.clone(), own.from); s.paste_looks(b, own.looks.clone()); s.edit(.Paste { at: b, rows, from: .Some(from) }); s.settle(); return }
     }
     s.edit(.Paste { at: b, rows: nako.ui.from_clipboard(text), from: .None })
     s.settle()
@@ -554,6 +602,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if msg is .Theme { s.is_dark = !s.is_dark; cmds.focus(if s.draft is .Some(_) { s.edit_id() } else { grid_id() }); return }
     // The book is away while something slow is done to it.
     if s.is_busy { return }
+    if s.has_looks && !(msg is .Looks | .Drag(_) | .Lift | .Focus | .Slide(_)) { s.has_looks = false; if msg is .Press { .. } { return } }
     match msg {
         .Press { at, clicks, extends } => s.press(at, clicks, extends, mut cmds),
         .Drag(at) => match s.hold {
@@ -625,6 +674,13 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Sheet(i) => if s.draft is .Some(_) && s.field.value.starts_with("=") { s.is_hinting = false; s.look_at(i); cmds.focus(s.edit_id()) } else if s.apply() && !s.is_busy { s.show_sheet(i) },
         .Focus => cmds.focus(grid_id()),
         .Theme => (),
+        .Looks => if s.has_looks { s.has_looks = false; cmds.focus(grid_id()) } else if s.apply() && !s.is_busy { s.has_looks = true },
+        .Look(code) => if s.apply() && !s.is_busy { s.give_look(code); cmds.focus(grid_id()) },
+        .Places(is_more) => if s.apply() && !s.is_busy {
+            let code = sheets.core.with_places(s.look_now(), is_more, s.model.book.sheets[s.sheet].cell(s.active.row, s.active.column).value)
+            s.give_look(code)
+            cmds.focus(grid_id())
+        },
     }
     s.settle()
 }

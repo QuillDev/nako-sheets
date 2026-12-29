@@ -46,7 +46,7 @@ const jobs = {
     const b = await read(file, start, Math.max(start, end))
     return lend([b], p => wasm.sheets_csv(p, b.length, from ? mark : 0, end >= file.size ? 1 : 0))
   },
-  cells: ({ bytes, dates }) => lend([bytes, dates], (p, d) => wasm.sheets_cells(p, bytes.length, d, dates.length)),
+  cells: ({ bytes, styles }) => lend([bytes, styles], (p, s) => wasm.sheets_cells(p, bytes.length, s, styles.length)),
   shared: ({ bytes }) => lend([bytes], p => wasm.sheets_shared(p, bytes.length)),
   unpack({ file, from, to, deflated, name }) {
     const raw = file.slice(from, to).stream()

@@ -81,9 +81,40 @@ pub fn Texts.add(mut t: Texts, b: [u8]) -> u64 {
 /// `values` holds a number as it is, a text as its place in `Texts`, and a bool as 0 or 1.
 pub struct Column { pub kinds: Vec<u8> = [], pub values: Vec<f64> = [] }
 
-pub struct Sheet { pub name: str = "Sheet1", pub columns: Vec<Column> = [], pub rows: u64 = 0 }
+/// Cells from row `from` down have this look, up to the next run.
+@derive(Copy)
+pub struct Run { pub from: u64, pub look: u64 }
 
-pub struct Book { pub sheets: Vec<Sheet> = [], pub texts: Texts = Texts {} }
+/// `looks` has the runs of each column that has a format.
+pub struct Sheet { pub name: str = "Sheet1", pub columns: Vec<Column> = [], pub rows: u64 = 0, pub looks: Vec<Vec<Run>> = [] }
+
+/// `looks` are the format codes in use.
+pub struct Book { pub sheets: Vec<Sheet> = [], pub texts: Texts = Texts {}, pub looks: Vec<str> = ["General"] }
+
+/// A cell's format, as its place in the book's `looks`.
+pub fn Sheet.look(s: Sheet, row: u64, column: u64) -> u64 {
+    if column >= s.looks.len() { return 0 }
+    let (low, high) = (0u64, s.looks[column].len())
+    while low < high { let mid = (low + high) / 2; if s.looks[column][mid].from <= row { low = mid + 1 } else { high = mid } }
+    if low == 0 { 0 } else { s.looks[column][low - 1].look }
+}
+
+/// Formats part of a column. A `bottom` of `std.u64.MAX` goes on for new rows too.
+pub fn Sheet.paint(mut s: Sheet, column: u64, top: u64, bottom: u64, look: u64) {
+    while s.looks.len() <= column { s.looks.push([]) }
+    let n = s.looks[column].len()
+    if bottom == std.u64.MAX && (n == 0 || s.looks[column][std.num.max(n, 1) - 1].from < top) {
+        if n == 0 || s.looks[column][n - 1].look != look { s.looks[column].push(Run { from: top, look }) }
+        return
+    }
+    let under = if bottom == std.u64.MAX { look } else { s.look(bottom + 1, column) }
+    let (out, last): (Vec<Run>, u64) = ([], 0)
+    for r in s.looks[column] { if r.from < top { out.push(r); last = r.look } }
+    if last != look { out.push(Run { from: top, look }) }
+    if under != look { out.push(Run { from: bottom + 1, look: under }) }
+    if bottom != std.u64.MAX { for r in s.looks[column] { if r.from > bottom + 1 { out.push(r) } } }
+    s.looks[column] = move out
+}
 
 /// Puts a value in a cell. Rows skipped on the way down stay empty.
 pub fn Sheet.put(mut s: Sheet, row: u64, column: u64, kind: u8, value: f64) {

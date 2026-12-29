@@ -18,9 +18,9 @@ pub fn csv_part(b: [u8], mark: u8, is_last: bool) -> Part {
     Part { sheet: std.mem.replace(mut r.sheet, Sheet {}), texts: std.mem.replace(mut r.texts, Texts {}), next, is_below: true, is_whole }
 }
 
-/// Whole rows of a workbook's sheet.
-pub fn cells_part(b: [u8], dates: Vec<bool>) -> Part fails { BadFile } {
-    let (l, p) = (Loading { dates: dates.clone() }, Part {})
+/// Whole rows of a workbook's sheet. `styles` are as in `Outline`.
+pub fn cells_part(b: [u8], styles: Vec<u32>) -> Part fails { BadFile } {
+    let (l, p) = (Loading { styles: styles.clone() }, Part {})
     let _ = cells_in(b, 0, mut l, mut p.sheet, mut p.texts)?
     p.base = l.base ?? l.row
     p.next = l.row
@@ -67,6 +67,11 @@ pub fn Part.pack(p: Part, mut out: std.bytes.Bytes) {
         for n in [w.column, w.first, w.last, if w.shared is .Some(id) { id + 1 } else { 0 }, w.tall, w.wide, w.text.len()] { out.push_u64_le(n) }
         out.push_str(w.text)
     }
+    out.push_u64_le(p.sheet.looks.len())
+    for runs in p.sheet.looks {
+        out.push_u64_le(runs.len())
+        for r in runs { out.push_u64_le(r.from); out.push_u64_le(r.look) }
+    }
 }
 
 /// Takes what `pack` made.
@@ -97,6 +102,13 @@ pub fn unpack(b: [u8]) -> Part {
         at += 56
         p.written.push(Written { column: n[0], first: n[1], last: n[2], shared: if n[3] > 0 { .Some(n[3] - 1) } else { .None }, tall: n[4], wide: n[5], text: std.text.from_utf8_lossy(b[at..at + n[6]]) })
         at += n[6]
+    }
+    let wide = std.bytes.load_u64_le(b, at)
+    at += 8
+    for _ in 0..wide {
+        let n = std.bytes.load_u64_le(b, at)
+        p.sheet.looks.push([Run { from: std.bytes.load_u64_le(b, at + 8 + i * 16), look: std.bytes.load_u64_le(b, at + 16 + i * 16) } for i in 0..n])
+        at += 8 + n * 16
     }
     p
 }
@@ -156,6 +168,7 @@ pub fn Join.add(mut j: Join, sheet: u64, p: Part, share: f64) fails { BadFile } 
         }
         j.book.sheets[sheet].columns[k] = move c
     }
+    for k in 0..p.sheet.looks.len() { for r in p.sheet.looks[k] { j.book.sheets[sheet].paint(k, base + r.from, std.u64.MAX, r.look) } }
     j.book.sheets[sheet].rows = std.num.max(j.book.sheets[sheet].rows, base + p.sheet.rows)
     j.nexts[sheet] = above + p.next
 }

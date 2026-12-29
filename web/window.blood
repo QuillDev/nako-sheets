@@ -155,7 +155,7 @@ priv fn Page.show(mut p: Page, share: f32) { p.state.share = .Some(share); p.run
 @derive(std.Json)
 priv struct Listed { path: str, local: u64, size: u64, full: u64, deflated: bool }
 @derive(std.Json)
-priv struct Outlined { shared: Option<u64>, sheets: Vec<u64>, dates: Vec<bool> }
+priv struct Outlined { shared: Option<u64>, sheets: Vec<u64>, styles: Vec<u32> }
 
 /// Reads a workbook's list of files from the end of it, starting at `start`, and tells the page. Returns where to read from instead when that is too late, -1 when done and -2 when it can't.
 @export("sheets_directory")
@@ -179,8 +179,10 @@ pub fn outline(id: u64, list: [u8], links: [u8], styles: [u8]) -> u32 {
     provide { nako.native.Window, Browser } { std.hot.with_box_mut<Page, u32>(id) { mut p =>
         match try sheets.core.outline(p.files, list, links, styles) {
             .Ok(o) => {
-                p.load = .Parts(sheets.core.Join.new([s.0.clone() for s in o.sheets]))
-                Browser.tell(std.bytes.of_str(std.json.encode(Outlined { shared: o.shared, sheets: [s.1 for s in o.sheets], dates: o.dates.clone() })))
+                let join = sheets.core.Join.new([s.0.clone() for s in o.sheets])
+                join.book.looks = o.looks.clone()
+                p.load = .Parts(move join)
+                Browser.tell(std.bytes.of_str(std.json.encode(Outlined { shared: o.shared, sheets: [s.1 for s in o.sheets], styles: o.styles.clone() })))
                 1
             },
             .Err(e) => { p.fail_load(e.why); 0 },

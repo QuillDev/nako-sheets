@@ -20,7 +20,7 @@ test "workbook rows keep their places across parts and find their shared texts" 
     let j = Join.new(["One"])
     j.add_shared(shared_part(b"<si><t>a &amp; b</t></si><si><r><t>c</t></r><r><t>d</t></r></si>").sent())
     j.add(0, cells_part(b"<row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c><c r=\"C1\"><v>2.5</v></c></row>", [])?.sent(), 0.5)?
-    j.add(0, cells_part(b"<row r=\"4\"><c r=\"A4\" s=\"1\"><v>45322</v></c><c r=\"B4\" t=\"s\"><v>0</v></c></row>", [false, true])?.sent(), 0.5)?
+    j.add(0, cells_part(b"<row r=\"4\"><c r=\"A4\" s=\"1\"><v>45322</v></c><c r=\"B4\" t=\"s\"><v>0</v></c></row>", [0, 1])?.sent(), 0.5)?
     assert j.done().csv(0) == "cd,,2.5\n,,\n,,\n2024-01-31,a & b,\n"
 }
 

@@ -39,7 +39,15 @@ pub fn Model.formula_at(m: Model, sheet: u64, row: u64, column: u64) -> Option<u
 pub fn Model.text(m: Model, sheet: u64, row: u64, column: u64) -> str {
     if m.formula_at(sheet, row, column) is .Some(i) { return moved(m.formulas[i].text, row.to_i64() - m.formulas[i].row.to_i64(), 0) }
     if sheet >= m.book.sheets.len() { return "" }
-    m.book.shown(m.book.sheets[sheet].cell(row, column))
+    let c = m.book.sheets[sheet].cell(row, column)
+    if c.kind == NUMBER && m.is_percent(sheet, row, column) { return "${plain(c.value * 100.0)}%" }
+    m.book.exact(sheet, row, column)
+}
+priv fn Model.is_percent(m: Model, sheet: u64, row: u64, column: u64) -> bool { m.book.looks[m.book.sheets[sheet].look(row, column)].contains("%") }
+
+/// Typing 7 in a cell shown in percent means 7%.
+pub fn Model.meant(m: Model, sheet: u64, row: u64, column: u64, text: str) -> str {
+    if number_in(std.bytes.of_str(text)) is .Some(x) && std.f64.max(x, -x) >= 1.0 && m.is_percent(sheet, row, column) { "$text%" } else { text.clone() }
 }
 
 /// Empties cells and takes their formulas away. A fill cut in two goes on above and below.
@@ -72,12 +80,22 @@ pub fn Model.set(mut m: Model, sheet: u64, row: u64, column: u64, text: str) fai
     let is_formula = text.len() > 1 && text.starts_with("=")
     let steps: Vec<Node> = if is_formula { parse(text)? } else { [] }
     m.clear(Place { sheet, top: row, left: column, bottom: row, right: column })
-    if is_formula { m.formulas.push(Formula { sheet, column, row, first: row, last: row, text: text.clone(), steps }) } else { put_text(mut m.book.sheets[sheet], mut m.book.texts, row, column, std.bytes.of_str(text)) }
+    if is_formula { m.formulas.push(Formula { sheet, column, row, first: row, last: row, text: text.clone(), steps }); return }
+    let look = m.book.sheets[sheet].look(row, column)
+    if m.book.looks[look] == "@" && !text.is_empty() { let id = m.book.texts.add(std.bytes.of_str(text)); m.book.sheets[sheet].put(row, column, TEXT, id.to_f64()); return }
+    if money_in(text) is .Some((x, code)) {
+        m.book.sheets[sheet].put(row, column, NUMBER, x)
+        if look == 0 { let own = m.book.look_of(code); m.book.sheets[sheet].paint(column, row, row, own) }
+        return
+    }
+    put_text(mut m.book.sheets[sheet], mut m.book.texts, row, column, std.bytes.of_str(text))
 }
 
 /// Copies a cell down to `last`, moving the cells its formula reads along with it.
 pub fn Model.fill(mut m: Model, sheet: u64, row: u64, column: u64, last: u64) {
     if last <= row { return }
+    let look = m.book.sheets[sheet].look(row, column)
+    if look != 0 || column < m.book.sheets[sheet].looks.len() { m.book.sheets[sheet].paint(column, row, last, look) }
     if m.formula_at(sheet, row, column) is .Some(i) {
         let f = m.formulas[i].clone()
         m.clear(Place { sheet, top: row, left: column, bottom: last, right: column })
@@ -231,7 +249,7 @@ pub fn Book.write_csv(b: Book, sheet: u64, from: u64, to: u64, mut out: std.byte
             if j > 0 { out.push_byte(',') }
             let c = b.sheets[sheet].cell(i, j)
             if c.kind == EMPTY { continue }
-            let s = b.shown(c)
+            let s = b.exact(sheet, i, j)
             if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") { out.push_byte('"'); out.push_str(s.replace("\"", "\"\"")); out.push_byte('"') } else { out.push_str(s) }
         }
         out.push_byte('\n')

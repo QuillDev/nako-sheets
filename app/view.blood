@@ -134,8 +134,55 @@ pub fn State.slide_names(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
 
 pub fn State.theme(s: State) -> nako.ui.Theme { if s.is_dark { nako.ui.Theme.dark() } else { nako.ui.Theme.light() } }
 priv fn ink(t: nako.ui.Theme, rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(t.rgb(rgb), 1.0)) }
-priv fn button(mut v: ui.View<Msg>, t: nako.ui.Theme, key: str, label: str, is_on: bool, move msg: Msg) {
-    nako.ui.action(mut v, key, label, 30.0, ui.Style { bg: if is_on { ink(t, nako.ui.FILL) } else { .Some(ui.Color.clear()) }, hover_bg: ink(t, nako.ui.HOVER), color: ink(t, nako.ui.INK), radius: 15.0, pad: ui.Insets.xy(12.0, 0.0), font: ui.Font.sized(13.0, nako.ui.MEDIUM) }, true, move msg)
+priv fn button(mut v: ui.View<Msg>, t: nako.ui.Theme, key: str, label: str, is_on: bool, move msg: Msg, name: str = "") {
+    nako.ui.action(mut v, key, label, 30.0, ui.Style { bg: if is_on { ink(t, nako.ui.FILL) } else { .Some(ui.Color.clear()) }, hover_bg: ink(t, nako.ui.HOVER), color: ink(t, nako.ui.INK), radius: 15.0, pad: ui.Insets.xy(12.0, 0.0), font: ui.Font.sized(13.0, nako.ui.MEDIUM) }, true, move msg, nako.ui.Icon {}, 8.0, .Hug, name)
+}
+
+/// The formats to pick from, each with its code.
+priv fn looks() -> Vec<(str, str)> {
+    [
+        ("Automatic", sheets.core.GENERAL), ("Number", "#,##0.00"), ("Accounting", sheets.core.ACCOUNTING), ("Currency", "$$#,##0.00"), ("Currency, no cents", "$$#,##0"),
+        ("Percent", "0.00%"), ("Scientific", "0.00E+00"), ("Date", "m/d/yyyy"), ("Date and time", "m/d/yyyy h:mm:ss"), ("Time", "h:mm:ss AM/PM"), ("Plain text", "@"),
+    ]
+}
+/// What a code is called, whatever its decimals.
+priv fn look_name(code: str) -> str {
+    for (name, own) in looks() { if own == code { return name.clone() } }
+    if sheets.core.is_date_look(code) { return "Date" }
+    if code.contains("%") { return "Percent" }
+    if code.contains("E+") { return "Scientific" }
+    if code.contains("* ") { return "Accounting" }
+    if code.contains("$$") { return "Currency" }
+    if code.contains("0") { "Number" } else { "Custom" }
+}
+
+priv const LOOK_W: f32 = 124.0
+priv const LOOKS_W: f32 = 260.0
+
+priv fn look_button(s: State, mut v: ui.View<Msg>, t: nako.ui.Theme) {
+    let look = ui.Style { bg: if s.has_looks { ink(t, nako.ui.FILL) } else { .Some(ui.Color.clear()) }, hover_bg: ink(t, nako.ui.HOVER), radius: 15.0, pad: ui.Insets.xy(12.0, 0.0) }
+    nako.ui.press(mut v, "look", "Format", ui.Box { w: .Fixed(LOOK_W), h: .Fixed(30.0), align: .Center, gap: 4.0 }, look, true, .Looks) { mut v =>
+        v.text_box("name", look_name(s.look_now()), .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(t, nako.ui.INK), font: ui.Font.sized(13.0, nako.ui.MEDIUM) }))
+        nako.ui.Icon { path: "m6 9 6 6 6-6", ink: ink(t, nako.ui.GREY), size: 14.0 }.draw(mut v)
+    }
+}
+
+/// The list of formats, each showing the active cell's number that way.
+priv fn look_list(s: State, mut v: ui.View<Msg>, x: f32) {
+    let t = s.theme()
+    let c = s.model.book.sheets[s.sheet].cell(s.active.row, s.active.column)
+    let sample = if c.kind == sheets.core.NUMBER || c.kind == sheets.core.DATE { c.value } else { 1234.5 }
+    let now = look_name(s.look_now())
+    let panel = ui.Style { bg: ink(t, nako.ui.PAPER), border: ink(t, nako.ui.LINE), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(5.0) }
+    nako.ui.popup(mut v, "looks", x, 0.0, LOOKS_W, true, .None, panel, .Looks) { mut v =>
+        for (name, code) in looks() {
+            let look = ui.Style { bg: if name == now { ink(t, nako.ui.FILL) } else { .Some(ui.Color.clear()) }, hover_bg: ink(t, nako.ui.HOVER), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+            nako.ui.press(mut v, name, name, ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 10.0 }, look, true, .Look(code.clone())) { mut v =>
+                v.text("name", name, v.style(ui.Style { color: ink(t, nako.ui.INK), font: ui.Font.sized(13.0, 0) }))
+                v.text_box("sample", if code == "@" { "" } else { sheets.core.face_of(code, sample).whole() }, .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(t, nako.ui.GREY), font: ui.Font.aligned(13.0, 0, .Right) }))
+            }
+        }
+    }
 }
 
 /// Only the cells that show are put in the table, so its size doesn't matter.
@@ -150,16 +197,21 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     for j in s.left..end { head.push(nako.ui.Cell<Msg> { text: sheets.core.column_name(j), ink: nako.ui.GREY }) }
     g.add_row(HEAD_H, "", move head)
     g.rules.push(0)
+    let signs: Vec<(u64, u64, str, u32)> = []
     let last = std.num.min(s.top + ((h - HEAD_H) / ROW_H).to_u64() + 2, s.row_room())
     for i in s.top..last {
         let row: Vec<nako.ui.Cell<Msg>> = [nako.ui.Cell<Msg> { text: "${i + 1}", ink: nako.ui.GREY }]
         for j in s.left..end {
             let c = s.model.book.sheets[s.sheet].cell(i, j)
-            let is_left = c.kind == sheets.core.TEXT
-            let text = s.model.book.shown(c)
+            let f = s.model.book.face(s.sheet, i, j)
+            let is_left = f.is_left
+            let text = f.text.clone()
             let room = s.width(j) - 14.0
-            if s.text.width(text, 0, 13.0) > room { text = if is_left { p.short(text.replace("\n", " "), 13.0, 0, room) } else { "####" } }
-            row.push(nako.ui.Cell<Msg> { text, is_left, indent: if is_left { 8.0 } else { 0.0 }, ink: if c.kind == sheets.core.ERROR { nako.ui.RED } else { nako.ui.INK } })
+            let fits = s.face_width(f) <= room
+            if !fits { text = if is_left { p.short(text.replace("\n", " "), 13.0, 0, room) } else { "####" } }
+            let ink = if c.kind == sheets.core.ERROR || f.is_red { nako.ui.RED } else { nako.ui.INK }
+            if fits && !f.left.is_empty() { signs.push((i - s.top + 1, j - s.left + 1, f.left.clone(), ink)) }
+            row.push(nako.ui.Cell<Msg> { text, is_left, indent: if is_left { 8.0 } else { 0.0 }, tail: if fits { s.text.width(f.tail, 0, 13.0) } else { 0.0 }, ink })
         }
         g.add_row(ROW_H, "", move row)
         g.rules.push(1)
@@ -168,6 +220,7 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     p.block(view, nako.ui.PAPER, 0.0)
     p.grid(g, nako.ui.Offset {}, .None)
     p.open(nako.ui.spot(SIDE_W, HEAD_H, w - SIDE_W, h - HEAD_H))
+    for (i, j, sign, ink) in signs { let at = g.spot(nako.ui.Offset {}, i, j); p.write(nako.ui.spot(at.x + 8.0, at.y, at.w - 8.0, at.h), sign, nako.ui.Type { size: 13.0, ink }) }
     let b = s.block()
     if !s.is_away() { for i in s.top..last { for j in s.left..end {
         if i < b.top || i > b.bottom || j < b.left || j > b.right { continue }
@@ -239,6 +292,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             button(mut v, t, "open", "Open", false, .Open)
             button(mut v, t, "save", "Save as CSV", false, .Save)
             button(mut v, t, "fill", "Fill down", false, .Fill)
+            look_button(s, mut v, t)
+            button(mut v, t, "fewer", ".0", false, .Places(false), "Fewer decimals")
+            button(mut v, t, "more", ".00", false, .Places(true), "More decimals")
             v.text_box("cell", slot_name(s.active), .Fixed(84.0), .Fixed(20.0), v.style(ui.Style { color: ink(t, nako.ui.GREY), font: ui.Font.aligned(13.0, 0, .Right) }))
             formula_field(mut v, "formula", s, .Fill, 30.0, 14.0, ui.Style { bg: ink(t, nako.ui.FILL), radius: 8.0 }, true)
             button(mut v, t, "theme", if s.is_dark { "Light mode" } else { "Dark mode" }, false, .Theme)
@@ -250,6 +306,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             v.on_input { move e => input(e) }
             if s.is_busy { return }
+            if s.has_looks {
+                let x: f32 = 10.0
+                for label in ["Open", "Save as CSV", "Fill down"] { x += s.text.width(label, nako.ui.MEDIUM, 13.0) + 30.0 }
+                look_list(s, mut v, x)
+                return
+            }
             if s.draft is .None { return }
             if s.cell_spot(w, tall) is .Some(at) {
                 let need = v.measure_text(s.field.value, ui.Font.sized(13.0, 0)) + 24.0

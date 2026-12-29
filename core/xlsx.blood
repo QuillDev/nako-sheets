@@ -87,7 +87,7 @@ priv fn text_in(b: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// `base` is the first row with something in it, which the sheet being read starts from. `is_known` once a row said its number.
-struct Loading { row: u64 = 0, column: u64 = 0, base: Option<u64> = .None, is_known: bool = false, has_known: bool = false, has_loose: bool = false, written: Vec<Written> = [], lasts: Map<u64, u64> = Map.new(), dates: Vec<bool> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+struct Loading { row: u64 = 0, column: u64 = 0, base: Option<u64> = .None, is_known: bool = false, has_known: bool = false, has_loose: bool = false, written: Vec<Written> = [], lasts: Map<u64, u64> = Map.new(), styles: Vec<u32> = [], look: u64 = 0, text: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 priv fn Loading.put(mut l: Loading, mut s: Sheet, kind: u8, value: f64) fails { BadFile } {
     let base = l.base ?? l.row
@@ -95,6 +95,7 @@ priv fn Loading.put(mut l: Loading, mut s: Sheet, kind: u8, value: f64) fails { 
     l.base = .Some(base)
     if l.is_known { l.has_known = true } else { l.has_loose = true }
     s.put(l.row - base, l.column, kind, value)
+    s.paint(l.column, l.row - base, std.u64.MAX, l.look)
 }
 
 priv fn shared_in(b: [u8], mut s: Sheet, mut texts: Texts) {
@@ -165,6 +166,12 @@ priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts:
     }
     if body.is_empty() { return }
     if body.len() > 3 && body[0] == '<' && body[1] == 'f' && (body[2] == '>' || body[2] == ' ' || body[2] == '/') { formula_in(body, mut l) }
+    let (s0, s1) = attribute(tag, b"s")
+    let style: u64 = 0
+    for c in tag[s0..s1] { if c >= '0' && c <= '9' && style < 1_000_000 { style = style * 10 + (c - '0').to_u64() } }
+    let own_style: u64 = if style < l.styles.len() { l.styles[style].to_u64() } else { 0 }
+    let is_date = own_style % 2 == 1
+    l.look = own_style / 2
     let (t0, t1) = attribute(tag, b"t")
     let kind: u8 = if t1 == t0 { 'n' } else if t1 - t0 == 1 { tag[t0] } else if tag[t0] == 'i' { 'i' } else { 't' }
     if kind == 'i' {
@@ -185,10 +192,6 @@ priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts:
         for c in v { if c < '0' || c > '9' || id > 4_294_967_295 { fail BadFile { why: "The file is damaged" } }; id = id * 10 + (c - '0').to_u64() }
         l.put(mut s, SHARED, id.to_f64())?
     } else if kind == 'b' { l.put(mut s, BOOL, if v[0] == '1' { 1.0 } else { 0.0 })? } else if kind == 'n' {
-        let (s0, s1) = attribute(tag, b"s")
-        let style: u64 = 0
-        for c in tag[s0..s1] { if c >= '0' && c <= '9' && style < 1_000_000 { style = style * 10 + (c - '0').to_u64() } }
-        let is_date = style < l.dates.len() && l.dates[style]
         let number = number_in(v) ?? fail BadFile { why: "The file is damaged" }
         l.put(mut s, if is_date { DATE } else { NUMBER }, number)?
     } else {
@@ -212,44 +215,46 @@ priv fn small(b: [u8], files: Vec<Packed>, path: str) -> Vec<u8> fails { BadFile
     []
 }
 
-/// Which cell styles show a date.
-priv fn dates_in(b: [u8]) -> Vec<bool> {
-    let custom: Set<str> = Set.new()
-    let i = find(b, 0, b"<numFmt ")
-    while i < b.len() {
+/// The codes a workbook means by a number alone.
+priv fn known_look(id: u64) -> str {
+    match id {
+        1 => "0", 2 => "0.00", 3 => "#,##0", 4 => "#,##0.00",
+        5 => "$$#,##0_);($$#,##0)", 6 => "$$#,##0_);[Red]($$#,##0)", 7 => "$$#,##0.00_);($$#,##0.00)", 8 => "$$#,##0.00_);[Red]($$#,##0.00)",
+        9 => "0%", 10 => "0.00%", 11 => "0.00E+00", 12 => "# ?/?", 13 => "# ??/??",
+        14 => "m/d/yyyy", 15 => "d-mmm-yy", 16 => "d-mmm", 17 => "mmm-yy", 18 => "h:mm AM/PM", 19 => "h:mm:ss AM/PM", 20 => "h:mm", 21 => "h:mm:ss", 22 => "m/d/yyyy h:mm",
+        37 => "#,##0_);(#,##0)", 38 => "#,##0_);[Red](#,##0)", 39 => "#,##0.00_);(#,##0.00)", 40 => "#,##0.00_);[Red](#,##0.00)",
+        41 => "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)", 42 => "_($$* #,##0_);_($$* (#,##0);_($$* \"-\"_);_(@_)", 43 => "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)", 44 => ACCOUNTING,
+        45 => "mm:ss", 46 => "[h]:mm:ss", 47 => "mm:ss.0", 48 => "##0.0E+0", 49 => "@",
+        _ => GENERAL,
+    }
+}
+
+/// The formats in a workbook, and for each cell style twice the place of its own, plus one when that shows a date.
+priv fn styles_in(b: [u8]) -> (Vec<str>, Vec<u32>) {
+    let custom: Map<str, str> = Map.new()
+    let last = find(b, 0, b"</numFmts>")
+    let i = if last < b.len() { find(b, 0, b"<numFmt ") } else { b.len() }
+    while i < last {
         let end = find(b, i, b">")
-        if is_date_look(own(b[i..end], b"formatCode")) { let _ = custom.insert(own(b[i..end], b"numFmtId")) }
+        custom.insert(own(b[i..end], b"numFmtId"), own(b[i..end], b"formatCode"))
         i = find(b, end, b"<numFmt ")
     }
-    let out: Vec<bool> = []
+    let (book, out): (Book, Vec<u32>) = (Book {}, [])
     let from = find(b, 0, b"<cellXfs")
     let to = find(b, from, b"</cellXfs>")
     i = find(b[..to], from, b"<xf ")
     while i < to {
         let end = find(b, i, b">")
         let id = own(b[i..end], b"numFmtId")
-        let n = std.num.parse_u64(id) ?? 0
-        out.push((n >= 14 && n <= 22) || (n >= 45 && n <= 47) || custom.contains(id))
+        let code = custom.lookup(id) ?? known_look(std.num.parse_u64(id) ?? 0)
+        out.push((book.look_of(code) * 2 + (if is_date_look(code) { 1 } else { 0 })).to_u32())
         i = find(b[..to], std.num.min(end, to), b"<xf ")
     }
-    out
+    (book.looks.clone(), out)
 }
 
-/// A format with a day, month, year or hour outside quotes and brackets.
-priv fn is_date_look(look: str) -> bool {
-    let (quoted, bracketed, skip) = (false, false, false)
-    for c in std.bytes.of_str(look) {
-        if skip { skip = false; continue }
-        if c == '\\' || c == '_' || c == '*' { skip = true } else if c == '"' { quoted = !quoted } else if quoted { continue } else if c == '[' { bracketed = true } else if c == ']' { bracketed = false } else if !bracketed {
-            let low = c | 32
-            if low == 'y' || low == 'd' || low == 'm' || low == 'h' { return true }
-        }
-    }
-    false
-}
-
-/// Where a workbook keeps things: its shared texts and sheets by their places in the list of files, and which styles show a date.
-pub struct Outline { pub shared: Option<u64> = .None, pub sheets: Vec<(str, u64)> = [], pub dates: Vec<bool> = [] }
+/// Where a workbook keeps things: its shared texts and sheets by their places in the list of files, and its formats, with the one each cell style has.
+pub struct Outline { pub shared: Option<u64> = .None, pub sheets: Vec<(str, u64)> = [], pub looks: Vec<str> = [], pub styles: Vec<u32> = [] }
 
 /// Takes `xl/workbook.xml`, `xl/_rels/workbook.xml.rels` and `xl/styles.xml`.
 pub fn outline(files: Vec<Packed>, list: [u8], links: [u8], styles: [u8]) -> Outline fails { BadFile } {
@@ -257,7 +262,8 @@ pub fn outline(files: Vec<Packed>, list: [u8], links: [u8], styles: [u8]) -> Out
     // Old Mac workbooks count days from 1904.
     let is_1904 = find(list, 0, b"date1904=\"1\"") < list.len() || find(list, 0, b"date1904=\"true\"") < list.len()
     if is_1904 { fail BadFile { why: "This workbook counts dates from 1904, which this can't read yet" } }
-    let out = Outline { shared: files.find_index({ f => f.path == "xl/sharedStrings.xml" }), dates: dates_in(styles) }
+    let (looks, own_styles) = styles_in(styles)
+    let out = Outline { shared: files.find_index({ f => f.path == "xl/sharedStrings.xml" }), looks, styles: own_styles }
     let i = find(list, 0, b"<sheet ")
     while i < list.len() {
         let end = find(list, i, b">")
@@ -316,11 +322,11 @@ priv fn Flow.go(mut f: Flow, b: [u8]) fails { BadFile } {
     }
 }
 
-priv fn Chore.go(mut c: Chore, b: [u8], dates: Vec<bool>) {
+priv fn Chore.go(mut c: Chore, b: [u8], styles: Vec<u32>) {
     c = try {
         match move std.mem.replace(mut c, Chore.Bad("")) {
             .Unpack(flow) => { let f = move flow; f.go(b)?; Chore.Unpack(move f) },
-            .Read { flow, bytes, .. } => { let got = if flow == std.u64.MAX { shared_part(bytes) } else { cells_part(bytes, dates)? }; Chore.Read { flow, bytes: move bytes, got: .Some(move got) } },
+            .Read { flow, bytes, .. } => { let got = if flow == std.u64.MAX { shared_part(bytes) } else { cells_part(bytes, styles)? }; Chore.Read { flow, bytes: move bytes, got: .Some(move got) } },
             other => move other,
         }
     } catch { BadFile { why } => Chore.Bad(why.clone()) }
@@ -331,6 +337,7 @@ pub fn read_xlsx(b: [u8], went: f32 -> ()) -> Model needs { std.tasks.Tasks } fa
     let files = match directory(b, 0)? { .Files(list) => list.clone(), .From(_) => fail BadFile { why: "The file is damaged" } }
     let o = outline(files, small(b, files, "xl/workbook.xml")?, small(b, files, "xl/_rels/workbook.xml.rels")?, small(b, files, "xl/styles.xml")?)?
     let j = Join.new([s.0.clone() for s in o.sheets])
+    j.book.looks = o.looks.clone()
     let waiting: Vec<Flow> = []
     let (all, done) = (0u64, 0u64)
     for k in 0..o.sheets.len() {
@@ -354,7 +361,7 @@ pub fn read_xlsx(b: [u8], went: f32 -> ()) -> Model needs { std.tasks.Tasks } fa
     loop {
         if !is_sharing { while chores.len() < width { if (try waiting.pop()).ok() is .Some(f) { chores.push(.Unpack(f.clone())) } else { break } } }
         if chores.is_empty() { break }
-        std.tasks.par_for_chunks_mut(mut chores, 1) { _i, mut some => some[0].go(b, o.dates) }
+        std.tasks.par_for_chunks_mut(mut chores, 1) { _i, mut some => some[0].go(b, o.styles) }
         let next: Vec<Chore> = []
         for chore in move std.mem.take(mut chores) {
             match move chore {

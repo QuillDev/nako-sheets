@@ -98,7 +98,7 @@ export async function load(file, { wasm, id, lend, told, wake }) {
     }
     const parts = await Promise.all(['xl/workbook.xml', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml'].map(small))
     if (!lend(parts, p => wasm.sheets_outline(id, ...p))) return
-    const { shared, sheets, dates } = told(), styles = Uint8Array.from(dates, Number)
+    const { shared, sheets, styles: numbers } = told(), styles = new Uint8Array(Uint32Array.from(numbers).buffer)
     const all = [...sheets, ...(shared == null ? [] : [shared])].reduce((n, k) => n + files[k].full, 0) || 1
     let done = 0
     // Unpacks one file while the pool reads the rows it already has.
@@ -116,7 +116,7 @@ export async function load(file, { wasm, id, lend, told, wake }) {
         ended = last
         const size = bytes.length
         if (size) {
-          const reading = pool.run(sheet < 0 ? { kind: 'shared', bytes } : { kind: 'cells', bytes, dates: styles }, [bytes.buffer])
+          const reading = pool.run(sheet < 0 ? { kind: 'shared', bytes } : { kind: 'cells', bytes, styles }, [bytes.buffer])
           reading.catch(() => {})
           waiting.push([reading, size])
         }
