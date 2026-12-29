@@ -27,7 +27,7 @@ pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last:
 
 /// The book goes along with slow work and comes back when it is done.
 pub enum Job { Pick, Open(str), Edit { model: sheets.core.Model, sheet: u64, edit: Edit }, Save { model: sheets.core.Model, sheet: u64, path: str } }
-pub enum News { Nothing, Opened { path: str, model: sheets.core.Model }, Back { model: sheets.core.Model, note: str }, Failed(str) }
+pub enum News { Nothing, Went { doing: str, share: f32 }, Opened { path: str, model: sheets.core.Model }, Back { model: sheets.core.Model, note: str }, Failed(str) }
 
 @derive(Copy, Eq)
 pub struct Slot { pub row: u64 = 0, pub column: u64 = 0 }
@@ -56,6 +56,9 @@ pub struct State {
     pub totals: str = ""
     pub note: str = ""
     pub is_busy: bool = false
+    /// What slow work is going on, and how much of it is done when that is known.
+    pub doing: str = ""
+    pub share: Option<f32> = .None
     pub jobs: Vec<Job> = []
     pub copies: Option<str> = .None
     pub wants_paste: bool = false
@@ -149,6 +152,7 @@ pub fn State.edit(mut s: State, move edit: Edit) {
         return
     }
     s.is_busy = true
+    s.doing = "Calculating"
     s.jobs.push(.Edit { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, edit: move edit })
 }
 
@@ -335,6 +339,8 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Open => { s.is_busy = true; s.jobs.push(.Pick) },
         .Save => if s.apply() && !s.is_busy {
             s.is_busy = true
+            s.doing = "Saving"
+            s.share = .Some(0.0)
             s.jobs.push(.Save { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, path: s.path.clone() })
         },
         .Fill => if s.apply() {
@@ -349,8 +355,12 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
 }
 
 pub fn State.hear(mut s: State, move news: News) {
+    if news is .Went { doing, share } { s.doing = doing.clone(); s.share = .Some(share); return }
     s.is_busy = false
+    s.doing = ""
+    s.share = .None
     match move news {
+        .Went { .. } => (),
         .Nothing => (),
         .Failed(why) => { s.note = why },
         .Opened { path, model } => { s.path = path; s.model = move model; s.note = ""; s.show_sheet(0) },

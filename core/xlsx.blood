@@ -304,6 +304,17 @@ pub fn XlsxReader.step(mut r: XlsxReader, b: [u8]) -> bool fails { BadFile } {
     r.at < r.parts.len()
 }
 
+/// How much is read, from 0 to 1.
+pub fn XlsxReader.share(r: XlsxReader) -> f32 {
+    let (done, all) = (r.z.taken(), 0u64)
+    for i in 0..r.parts.len() {
+        let size = r.files[r.parts[i].file].size
+        all += size
+        if i < r.at { done += size }
+    }
+    if all == 0 { 1.0 } else { (done.to_f64() / all.to_f64()).to_f32() }
+}
+
 pub fn XlsxReader.book(mut r: XlsxReader) -> Book { std.mem.replace(mut r.book, Book {}) }
 
 pub fn read_xlsx(b: [u8]) -> Book fails { BadFile } {

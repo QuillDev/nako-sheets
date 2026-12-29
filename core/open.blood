@@ -1,9 +1,23 @@
 namespace sheets.core
 
-/// Reads a workbook, a csv or a tab separated file.
-pub fn open_file(path: str) -> Book needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+priv const FEED: u64 = 4_194_304
+
+/// Reads a workbook, a csv or a tab separated file. `went` hears how much is read, from 0 to 1.
+pub fn open_file(path: str, went: f32 -> ()) -> Book needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer { let _ = try map.close() }
     let b = map.view_of()
-    if b.len() > 3 && b[0] == 'P' && b[1] == 'K' { read_xlsx(b)? } else { read_csv(b, "Sheet1") }
+    if b.len() > 3 && b[0] == 'P' && b[1] == 'K' {
+        let r = XlsxReader.open(b)?
+        while r.step(b)? { went(r.share()) }
+        return r.book()
+    }
+    let (r, at) = (CsvReader {}, 0u64)
+    while at < b.len() {
+        let to = std.num.min(at + FEED, b.len())
+        r.feed(b[at..to], to == b.len())
+        at = to
+        went((at.to_f64() / b.len().to_f64()).to_f32())
+    }
+    r.book()
 }

@@ -26,6 +26,9 @@
     note.hidden = false
   }
   const memory = (p, n) => new Uint8Array(page.wasm.memory.buffer, p >>> 0, n >>> 0)
+  // A timer would crawl while another tab is in front.
+  const line = new MessageChannel()
+  const pause = () => new Promise(next => { line.port1.onmessage = next; line.port2.postMessage(0) })
   // The file stays on this computer. It is read here a piece at a time.
   async function open(file) {
     if (!file) return
@@ -42,7 +45,7 @@
         wasm.sheets_feed(id, at, piece.length)
       }
       wasm.blood_free(at, PIECE)
-      while (wasm.sheets_step(id)) await new Promise(next => setTimeout(next))
+      while (wasm.sheets_step(id)) await pause()
       document.title = file.name
       loading = false
       page.wake()

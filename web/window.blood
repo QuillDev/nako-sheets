@@ -13,9 +13,10 @@ extern service Browser {
 priv enum Load { None, New, Csv(sheets.core.CsvReader), Whole(Vec<u8>), Xlsx { raw: Vec<u8>, reader: sheets.core.XlsxReader } }
 priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0 }
 
-priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, load: Load = .None, size: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None }
+priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None }
 
 priv const ROWS: u64 = 100_000
+priv const HANDED: f32 = 0.05
 
 @export("native_open")
 pub fn open(w: f32, h: f32) -> u64 {
@@ -68,6 +69,7 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         s.model.book.write_csv(s.sheet, s.at, to, mut out)
         Browser.piece(out.view_of())
         s.at = to
+        p.state.share = .Some((to.to_f64() / rows.to_f64()).to_f32())
         if to < rows { p.saving = .Some(move s); return true }
         let name = "${stem(if p.name.is_empty() { "sheet" } else { p.name })} edited.csv"
         Browser.saved(std.bytes.of_str(name))
@@ -105,6 +107,9 @@ pub fn start(id: u64, name: [u8], size: f64) -> u32 {
         if p.state.rows() > 200_000 { p.state.model = blank(); p.state.show_sheet(0) }
         p.name = std.text.from_utf8_lossy(name)
         p.size = size.to_u64()
+        p.fed = 0
+        p.state.doing = "Opening ${p.name}"
+        p.state.share = .Some(0.0)
         p.load = .New
         p.runner.invalidate_all()
         1
@@ -121,6 +126,11 @@ pub fn feed(id: u64, b: [u8]) {
             .Whole(raw) => { let r = move raw; r.append_copy(b.to_vec()); .Whole(move r) },
             other => move other,
         }
+        p.fed += b.len()
+        // Handing over a workbook is quick next to unpacking it.
+        let share = (p.fed.to_f64() / std.num.max(p.size, 1).to_f64()).to_f32()
+        p.state.share = .Some(if p.load is .Whole(_) { share * HANDED } else { share })
+        p.runner.invalidate_all()
         1
     }
 }
@@ -143,7 +153,7 @@ fn Page.finish(mut p: Page) -> u32 needs { ui.WindowHost } {
         .Xlsx { raw, reader } => {
             let r = move reader
             let (more, why) = try { (r.step(raw)?, "") } catch { sheets.core.BadFile { why } => (false, why.clone()) }
-            if more { p.load = .Xlsx { raw: move raw, reader: move r }; return 1 }
+            if more { p.state.share = .Some(HANDED + (1.0 - HANDED) * r.share()); p.runner.invalidate_all(); p.load = .Xlsx { raw: move raw, reader: move r }; return 1 }
             if why.is_empty() { p.hear(.Opened { path, model: sheets.core.Model { book: r.book() } }) } else { p.hear(.Failed(why)) }
         },
         // An empty file is an empty sheet.

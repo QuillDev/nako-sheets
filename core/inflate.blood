@@ -150,6 +150,9 @@ priv fn Inflate.coded(mut z: Inflate, input: [u8], want: u64, letters: Codes, di
     false
 }
 
+/// How many packed bytes are read.
+pub fn Inflate.taken(z: Inflate) -> u64 { z.at }
+
 /// Lets go of what has been read, and returns where reading goes on from.
 pub fn Inflate.drop(mut z: Inflate, read: u64) -> u64 {
     let n = z.out.len()

@@ -14,7 +14,7 @@ priv fn free_name(path: str, home: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn save(b: sheets.core.Book, sheet: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save(b: sheets.core.Book, sheet: u64, path: str, went: f32 -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     defer std.sys.Fs.close_quiet(move fd)
     let (out, rows, at) = (std.bytes.Bytes.new(), b.sheets[sheet].rows, 0u64)
@@ -24,11 +24,20 @@ priv fn save(b: sheets.core.Book, sheet: u64, path: str) needs { std.sys.Fs } fa
         b.write_csv(sheet, at, to, mut out)
         std.sys.Fs.write_all(fd, out.view_of())?
         at = to
+        went((at.to_f64() / rows.to_f64()).to_f32())
     }
 }
 
-priv fn open(path: str) -> sheets.app.News needs { std.sys.Fs, std.sys.Clock } {
-    try { sheets.app.News.Opened { path: path.clone(), model: sheets.core.Model { book: sheets.core.open_file(path)?, now: today() } } } catch {
+priv fn file_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..].clone()
+}
+
+priv fn open(path: str, news: std.sync.Channel<sheets.app.News>) -> sheets.app.News needs { std.sys.Fs, std.sys.Clock } {
+    let doing = "Opening ${file_name(path)}"
+    let _ = news.send(.Went { doing: doing.clone(), share: 0.0 })
+    try { sheets.app.News.Opened { path: path.clone(), model: sheets.core.Model { book: sheets.core.open_file(path, { x => let _ = news.send(.Went { doing: doing.clone(), share: x }) })?, now: today() } } } catch {
         sheets.core.BadFile { why } => sheets.app.News.Failed(why.clone()),
         std.sys.IoError { .. } => sheets.app.News.Failed("Can't open $path"),
     }
@@ -46,13 +55,13 @@ priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sh
         let said: sheets.app.News = match move job {
             .Pick => {
                 let picked = nako.native.pick(false)
-                if picked is .Some(paths) { if paths.is_empty() { .Nothing } else { open(paths[0]) } } else { .Failed("Can't show the file picker. Drop a file on the window instead.") }
+                if picked is .Some(paths) { if paths.is_empty() { .Nothing } else { open(paths[0], news) } } else { .Failed("Can't show the file picker. Drop a file on the window instead.") }
             },
-            .Open(path) => open(path),
+            .Open(path) => open(path, news),
             .Edit { model, sheet, edit } => { let m = move model; m.now = today(); let note = sheets.app.make(mut m, sheet, edit); .Back { model: move m, note } },
             .Save { model, sheet, path } => {
                 let name = free_name(path, home)
-                let note = try { save(model.book, sheet, name)?; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }
+                let note = try { save(model.book, sheet, name, { x => let _ = news.send(.Went { doing: "Saving", share: x }) })?; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }
                 .Back { model: move model, note }
             },
         }
@@ -82,9 +91,10 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
             if sh.take_drop() is .Some(list) && !s.is_busy { let paths = nako.native.file_paths(list); if !paths.is_empty() { s.is_busy = true; changed = true; s.jobs.push(.Open(paths[0].clone())) } }
         }
         for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
-        if news.try_recv() is .Ok(n) {
+        while news.try_recv() is .Ok(n) {
             s.hear(n.clone())
             changed = true
+            if n is .Went { .. } { continue }
             let _ = r.send(mut s, ui.app.MAIN, .Focus) { mut s, move msg, mut c => s.on(msg, mut c) }
         }
         if changed { r.invalidate_all() }

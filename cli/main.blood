@@ -6,7 +6,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let args = std.os.args()
         if args.is_empty() { std.sys.Stdio.eprintln("sheets FILE"); return 2 }
         let start = std.sys.Clock.now()
-        let book = try { sheets.core.open_file(args[0])? } catch {
+        let book = try { sheets.core.open_file(args[0], { _ => () })? } catch {
             sheets.core.BadFile { why } => { std.sys.Stdio.eprintln(why); return 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't open $path"); return 1 },
         }

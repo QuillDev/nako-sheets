@@ -66,6 +66,24 @@ priv fn input(e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
+/// The kit's own bar is red, which reads as an error here.
+priv fn bar(mut v: ui.View<Msg>, share: f32) {
+    let w: f32 = 320.0
+    v.row("share", ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: v.style(ui.Style { bg: ink(nako.ui.HOVER), radius: 3.0, clip_children: true }) }) { mut v =>
+        v.rect("done", ui.Box { w: .Fixed(w * ui.clamp01(share)), h: .Fixed(6.0), style: v.style(ui.Style { bg: ink(nako.ui.INK), radius: 3.0 }) })
+    }
+}
+
+/// What is going on while the cells are away, and how far it is.
+priv fn working(s: State, mut v: ui.View<Msg>) {
+    if s.doing.is_empty() { return }
+    v.col("busy", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        let label = if s.share is .Some(x) { "${s.doing} ${(x * 100.0).to_u64()}%" } else { s.doing.clone() }
+        v.text("doing", label, v.style(ui.Style { color: ink(nako.ui.INK), font: ui.Font.sized(14.0, 0) }))
+        if s.share is .Some(x) { bar(mut v, x) } else { ui.kit.spinner(mut v, "turning", 20.0, ui.Color.from_rgb(nako.ui.Theme.dark().rgb(nako.ui.GREY), 1.0)) }
+    }
+}
+
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let (w, h) = (v.width(), v.height())
     let grey = v.style(ui.Style { color: ink(nako.ui.GREY), font: ui.Font.sized(13.0, 0) })
@@ -84,7 +102,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         let tall = std.f32.max(h - 48.0 - 40.0, 60.0)
         v.stack("grid", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
-            if s.is_busy { v.text("busy", "Working", v.style(ui.Style { color: ink(nako.ui.GREY), font: ui.Font.sized(14.0, 0), pad: ui.Insets.all(24.0) })) } else { table(s, w, tall).show(mut v, { (_key: str, text: str) -> Msg => Msg.Typed(text.clone()) }) }
+            if s.is_busy { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, text: str) -> Msg => Msg.Typed(text.clone()) }) }
         }
         v.on_input { move e => input(e) }
         v.row("foot", ui.Box { h: .Fixed(40.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
