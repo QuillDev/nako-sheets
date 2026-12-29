@@ -34,7 +34,7 @@ priv fn file_name(path: str) -> str {
     path[from..].clone()
 }
 
-priv fn open(path: str, news: std.sync.Channel<sheets.app.News>) -> sheets.app.News needs { std.sys.Fs, std.sys.Clock } {
+priv fn open(path: str, news: std.sync.Channel<sheets.app.News>) -> sheets.app.News needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let doing = "Opening ${file_name(path)}"
     let _ = news.send(.Went { doing: doing.clone(), share: 0.0 })
     try { sheets.app.News.Opened { path: path.clone(), model: sheets.core.Model { book: sheets.core.open_file(path, { x => let _ = news.send(.Went { doing: doing.clone(), share: x }) })?, now: today() } } } catch {
@@ -50,7 +50,7 @@ priv fn today() -> f64 needs { std.sys.Clock } {
     (now.to_f64() / 1e9 + zone.to_f64()) / 86400.0 + 25569.0
 }
 
-priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>, home: str) needs { nako.native.Mobile, nako.native.Dialogs, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>, home: str) needs { nako.native.Mobile, nako.native.Dialogs, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     while (try jobs.recv()).ok() is .Some(job) {
         let said: sheets.app.News = match move job {
             .Pick => {

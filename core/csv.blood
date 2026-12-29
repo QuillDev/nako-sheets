@@ -71,3 +71,65 @@ priv fn CsvReader.cells(mut r: CsvReader, b: [u8], is_last: bool) -> u64 {
     }
     n
 }
+
+/// How much one worker reads at a time.
+priv const STRIPE: u64 = 8_388_608
+
+@derive(Copy)
+priv struct Stripe { from: u64, to: u64 }
+
+/// The start of the first line after `at`, going by line breaks alone.
+priv fn line_after(b: [u8], at: u64) -> u64 {
+    if at >= b.len() { return b.len() }
+    std.num.min(std.bytes.find_byte(b, at, b.len(), '\n') + 1, b.len())
+}
+
+/// Reads a file on every core. None when a cut falls inside a cell with line breaks, and then it has to be read from the top.
+/// The first stripe starts right, and each that ends between rows proves the next one does too.
+pub fn read_csv_wide(b: [u8], went: f32 -> (), stripe: u64 = STRIPE) -> Option<Book> needs { std.tasks.Tasks } {
+    let stripes: Vec<Stripe> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let to = line_after(b, at + stripe)
+        stripes.push(Stripe { from: at, to })
+        at = to
+    }
+    let mark = mark_of(b)
+    let parts: Vec<CsvReader> = []
+    let wave = std.tasks.Tasks.width() * 2
+    let k: u64 = 0
+    while k < stripes.len() {
+        let end = std.num.min(k + wave, stripes.len())
+        let read = std.tasks.par_map_dynamic(stripes.view_of()[k..end], 1) { s: Stripe =>
+            let r = CsvReader { mark: if s.from == 0 { 0 } else { mark } }
+            r.feed(b[s.from..s.to], s.to == b.len())
+            r
+        }
+        for i in 0..read.len() { if k + i + 1 < stripes.len() && (!read[i].held.is_empty() || read[i].column != 0) { return .None } }
+        parts.append_move(move read)
+        k = end
+        went((stripes[k - 1].to.to_f64() / b.len().to_f64()).to_f32())
+    }
+    let (texts, firsts, rows, wide): (Texts, Vec<(u64, u64)>, u64, u64) = (Texts {}, [], 0, 0)
+    for p in parts {
+        firsts.push((rows, texts.len()))
+        texts.join(p.texts)
+        // Counted by lines, since a blank last row holds nothing.
+        rows += if firsts.len() < parts.len() { p.row } else { p.sheet.rows }
+        wide = std.num.max(wide, p.sheet.columns.len())
+    }
+    let columns = std.tasks.par_map_dynamic([j for j in 0..wide], 1) { j: u64 =>
+        let c = Column { kinds: Vec.with_capacity(rows), values: Vec.with_capacity(rows) }
+        for i in 0..parts.len() {
+            if j >= parts[i].sheet.columns.len() { continue }
+            let (row, text) = firsts[i]
+            while c.kinds.len() < row { c.kinds.push(EMPTY); c.values.push(0.0) }
+            c.kinds.append_copy(parts[i].sheet.columns[j].kinds)
+            let start = c.values.len()
+            c.values.append_copy(parts[i].sheet.columns[j].values)
+            if text > 0 { for n in start..c.values.len() { if c.kinds[n] == TEXT { c.values[n] += text.to_f64() } } }
+        }
+        c
+    }
+    .Some(Book { sheets: [Sheet { columns, rows }], texts })
+}

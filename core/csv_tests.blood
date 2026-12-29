@@ -18,3 +18,26 @@ test "a file cut anywhere reads the same as the whole" {
         }
     }
 }
+
+test "reading in stripes gives the same sheet, or none when a cut is inside a cell" {
+    let cases: Vec<(str, bool)> = [
+        ("id,note\n1,a\n2,\"b, \"\"c\"\"\"\n\n3,a,extra\n007,\n5,b", true),
+        ("a\tb\r\n1\tx\r\n2\ty\r\n", true),
+        ("a,\"one\ntwo\nthree\nfour\"\nb,2\n", false),
+    ]
+    for (text, is_plain) in cases {
+        let b = std.bytes.of_str(text)
+        let want = read_csv(b, "Sheet1")
+        let (whole, cut) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        want.write_csv(0, 0, want.sheets[0].rows, mut whole)
+        provide { std.tasks.Tasks.Deterministic } {
+            let got = read_csv_wide(b, { _ => () }, 3)
+            assert got.is_some() == is_plain
+            if got is .Some(book) {
+                assert book.sheets[0].rows == want.sheets[0].rows
+                book.write_csv(0, 0, book.sheets[0].rows, mut cut)
+                assert cut.to_str()? == whole.to_str()?
+            }
+        }
+    }
+}

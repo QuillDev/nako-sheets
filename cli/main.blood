@@ -2,7 +2,7 @@
 namespace sheets.cli
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.is_empty() { std.sys.Stdio.eprintln("sheets FILE"); return 2 }
         let start = std.sys.Clock.now()

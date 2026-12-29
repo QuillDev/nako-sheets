@@ -9,13 +9,23 @@ pub const ERROR: u8 = 4
 /// A number shown as a date, in days since the end of 1899.
 pub const DATE: u8 = 5
 
-/// Every different text once, end to end in one buffer. `slots` finds a text by its hash.
-pub struct Texts { bytes: Vec<u8> = [], ends: Vec<u64> = [], slots: Vec<u32> = [] }
+/// Texts end to end in one buffer. `slots` finds a text by its hash, and `hashes` keeps each one so growing never reads the texts again.
+pub struct Texts { bytes: Vec<u8> = [], ends: Vec<u64> = [], hashes: Vec<u32> = [], slots: Vec<u32> = [] }
 
-priv fn hash_of(b: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
-    h ^ (h >> 32)
+/// Eight bytes at a time.
+@overflow(wrap)
+priv fn hash_of(b: [u8]) -> u32 {
+    let (h, i, n) = (b.len() ^ 0x9e3779b97f4a7c15, 0u64, b.len())
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * 0xff51afd7ed558ccd
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < n { rest = (rest << 8) | b[i].to_u64(); i += 1 }
+    h = (h ^ rest) * 0xff51afd7ed558ccd
+    h = (h ^ (h >> 32)) * 0xc4ceb9fe1a85ec53
+    ((h ^ (h >> 32)) & 0xffffffff).to_u32()
 }
 
 pub fn Texts.len(t: Texts) -> u64 { t.ends.len() }
@@ -25,29 +35,45 @@ pub fn Texts.raw(t: Texts, id: u64) -> [u8] {
 }
 pub fn Texts.text(t: Texts, id: u64) -> str { std.text.from_utf8_lossy(t.raw(id)) }
 
+/// The table's size is a power of two.
 priv fn Texts.grow(mut t: Texts) {
-    let size = std.num.max(t.slots.len() * 2, 1024)
+    let size = std.num.max(t.slots.len() * 4, 1024)
+    while size < (t.ends.len() + 1) * 2 { size *= 2 }
     let slots: Vec<u32> = Vec.filled(size, 0)
-    for id in 0..t.ends.len() {
-        let at = hash_of(t.raw(id)) % size
-        while slots[at] != 0 { at = (at + 1) % size }
+    for id in 0..t.hashes.len() {
+        let at = t.hashes[id].to_u64() & (size - 1)
+        while slots[at] != 0 { at = (at + 1) & (size - 1) }
         slots[at] = (id + 1).to_u32()
     }
     t.slots = move slots
 }
 
+/// Puts other texts after these without looking for ones in both, so a text can be here twice. `add` always finds the first.
+pub fn Texts.join(mut t: Texts, more: Texts) {
+    let from = t.bytes.len()
+    t.bytes.append_copy(more.bytes)
+    for end in more.ends { t.ends.push(from + end) }
+    t.hashes.append_copy(more.hashes)
+    t.slots = []
+}
+
 /// The number for a text, adding it the first time.
 pub fn Texts.add(mut t: Texts, b: [u8]) -> u64 {
     if (t.ends.len() + 1) * 2 > t.slots.len() { t.grow() }
-    let at = hash_of(b) % t.slots.len()
+    let hash = hash_of(b)
+    let mask = t.slots.len() - 1
+    let at = hash.to_u64() & mask
     while t.slots[at] != 0 {
         let id = t.slots[at].to_u64() - 1
-        if std.bytes.eq(t.raw(id), b) { return id }
-        at = (at + 1) % t.slots.len()
+        if t.hashes[id] == hash && std.bytes.eq(t.raw(id), b) { return id }
+        at = (at + 1) & mask
     }
     let id = t.ends.len()
-    t.bytes.append_copy(b.to_vec())
-    t.ends.push(t.bytes.len())
+    let from = t.bytes.len()
+    t.bytes.reserve_u8(b.len())
+    for c in b { t.bytes.push(c) }
+    t.ends.push(from + b.len())
+    t.hashes.push(hash)
     t.slots[at] = (id + 1).to_u32()
     id
 }
