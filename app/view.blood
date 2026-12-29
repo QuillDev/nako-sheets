@@ -59,7 +59,7 @@ priv fn colored(text: str, is_dark: bool) -> Vec<(sheets.core.Reference, u32)> {
 
 /// A field that shows the cells a formula names in color. The kit draws a field in one color, so the words are painted under it and its own are clear.
 priv fn formula_field(mut v: ui.View<Msg>, key: str, s: State, w: ui.Sizing, h: f32, size: f32, look: ui.Style, in_bar: bool) {
-    let field = if s.is_busy { ui.TextField {} } else { s.field.clone() }
+    let field = if s.is_gone() { ui.TextField {} } else { s.field.clone() }
     let text = field.value.clone()
     let slid = if in_bar { s.bar_slid } else { s.cell_slid }
     let (t, font) = (s.theme(), ui.Font.sized(size, 0))
@@ -154,6 +154,10 @@ priv fn look_name(code: str) -> str {
     if code.contains("* ") { return "Accounting" }
     if code.contains("$$") { return "Currency" }
     if code.contains("0") { "Number" } else { "Custom" }
+}
+
+priv fn step_button(mut v: ui.View<Msg>, t: nako.ui.Theme, key: str, label: str, path: str, is_on: bool, move msg: Msg) {
+    nako.ui.icon_action(mut v, key, label, nako.ui.Icon { path: path.clone(), ink: ink(t, nako.ui.INK), size: 16.0 }, ui.Style { bg: .Some(ui.Color.clear()), hover_bg: ink(t, nako.ui.HOVER), radius: 15.0 }, move msg, 30.0, is_on)
 }
 
 priv const LOOK_W: f32 = 124.0
@@ -292,6 +296,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             button(mut v, t, "open", "Open", false, .Open)
             button(mut v, t, "save", "Save as CSV", false, .Save)
             button(mut v, t, "fill", "Fill down", false, .Fill)
+            step_button(mut v, t, "undo", "Undo", "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11", !s.undos.is_empty(), .Undo)
+            step_button(mut v, t, "redo", "Redo", "m15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13", !s.redos.is_empty(), .Redo)
             look_button(s, mut v, t)
             button(mut v, t, "fewer", ".0", false, .Places(false), "Fewer decimals")
             button(mut v, t, "more", ".00", false, .Places(true), "More decimals")
@@ -302,14 +308,14 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         let tall = std.f32.max(h - 48.0 - 40.0, 60.0)
         v.stack("cells", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
             v.stack("grid", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
-                if s.is_busy { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, _text: str) -> Msg => Msg.Focus }) }
+                if s.is_gone() { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, _text: str) -> Msg => Msg.Focus }) }
             }
             v.on_input { move e => input(e) }
             if s.is_busy { return }
             if s.has_looks {
                 let x: f32 = 10.0
                 for label in ["Open", "Save as CSV", "Fill down"] { x += s.text.width(label, nako.ui.MEDIUM, 13.0) + 30.0 }
-                look_list(s, mut v, x)
+                look_list(s, mut v, x + 2.0 * 36.0)
                 return
             }
             if s.draft is .None { return }
@@ -326,7 +332,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             nako.ui.strip(mut v, "sheets", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 4.0 }) { mut v =>
                 if s.model.book.sheets.len() > 1 { for i in 0..s.model.book.sheets.len() { button(mut v, t, "sheet $i", s.model.book.sheets[i].name, i == s.sheet, .Sheet(i)) } }
             }
-            v.text("totals", if s.note.is_empty() { s.totals } else { s.note }, grey)
+            // Only said once it takes a while.
+            let slow = if s.turns > 20 && s.calc is .Some(own) { if own.share() is .Some(x) { "Calculating ${(x * 100.0).to_u64()}%" } else { "Calculating" } } else { "" }
+            v.text("totals", if !s.note.is_empty() { s.note } else if !slow.is_empty() { slow } else { s.totals }, grey)
         }
         // An ordinary wheel only goes up and down.
         v.on_input { move e => if e.kind is .Wheel { dx, dy, .. } && std.f32.abs(dy) >= std.f32.abs(dx) { .Send(.Slide(dy)) } else { .Pass } }

@@ -38,6 +38,8 @@ pub enum Msg {
     Look(str)
     /// One more decimal, or one less.
     Places(bool)
+    Undo
+    Redo
 }
 
 pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last: u64, left: u64, right: u64 }, Clear(sheets.core.Place), Paste { at: sheets.core.Place, rows: Vec<Vec<str>>, from: Option<Slot> } }
@@ -45,8 +47,8 @@ pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last:
 /// What was last copied here: the text other apps get, and the cells with their formulas, the first of them at `from`.
 pub struct Clip { pub text: str, pub rows: Vec<Vec<str>>, pub from: Slot, pub looks: Vec<Vec<u64>> }
 
-/// The book goes along with slow work and comes back when it is done.
-pub enum Job { Pick, Open(str), Edit { model: sheets.core.Model, sheet: u64, edit: Edit }, Save { model: sheets.core.Model, sheet: u64, path: str } }
+/// The book goes along to be saved and comes back when it is done.
+pub enum Job { Pick, Open(str), Save { model: sheets.core.Model, sheet: u64, path: str } }
 pub enum News { Nothing, Went { doing: str, share: f32 }, Opened { path: str, model: sheets.core.Model }, Back { model: sheets.core.Model, note: str }, Failed(str) }
 
 @derive(Copy, Eq)
@@ -100,6 +102,15 @@ pub struct State {
     pub totals: str = ""
     pub note: str = ""
     pub is_busy: bool = false
+    /// What still has to be worked out after an edit, and for how many turns it has been going on.
+    pub calc: Option<sheets.core.Refresh> = .None
+    pub turns: u64 = 0
+    pub saves_next: bool = false
+    /// What Undo and Redo put back, the last one first to go.
+    pub undos: Vec<sheets.core.Snapshot> = []
+    pub redos: Vec<sheets.core.Snapshot> = []
+    /// How big the grid was when the pointer or a key was last on it.
+    pub seen: Point = Point { x: 0.0, y: 0.0, w: 1200.0, h: 700.0 }
     /// What slow work is going on, and how much of it is done when that is known.
     pub doing: str = ""
     pub share: Option<f32> = .None
@@ -115,8 +126,10 @@ pub const HEAD_H: f32 = 28.0
 pub const ROW_H: f32 = 26.0
 pub const SIDE_W: f32 = 84.0
 pub const BAR_W: f32 = 14.0
-/// More cells than this are worked on in the background.
+/// A book with more rows than this is worked out a little each turn.
 priv const MANY: u64 = 200_000
+/// Undo keeps about this many cells.
+priv const KEPT: u64 = 10_000_000
 
 pub fn State.rows(s: State) -> u64 { if s.sheet < s.model.book.sheets.len() { s.model.book.sheets[s.sheet].rows } else { 0 } }
 pub fn State.columns(s: State) -> u64 { if s.sheet < s.model.book.sheets.len() { s.model.book.sheets[s.sheet].columns.len() } else { 0 } }
@@ -127,6 +140,8 @@ pub fn State.width(s: State, column: u64) -> f32 { if column < s.widths.len() { 
 pub fn State.block(s: State) -> sheets.core.Place {
     sheets.core.Place { sheet: s.sheet, top: std.num.min(s.active.row, s.head.row), left: std.num.min(s.active.column, s.head.column), bottom: std.num.max(s.active.row, s.head.row), right: std.num.max(s.active.column, s.head.column) }
 }
+/// Whether the book is away being saved, or another is coming.
+pub fn State.is_gone(s: State) -> bool { !s.doing.is_empty() }
 pub fn slot_name(at: Slot) -> str { "${sheets.core.column_name(at.column)}${at.row + 1}" }
 
 /// How wide a cell's face is, with a little between a sign at the left and the digits.
@@ -221,13 +236,14 @@ pub fn State.total(mut s: State) {
 }
 
 /// The format of the active cell.
-pub fn State.look_now(s: State) -> str { if s.is_busy || s.sheet >= s.model.book.sheets.len() { sheets.core.GENERAL } else { s.model.book.looks[s.model.book.sheets[s.sheet].look(s.active.row, s.active.column)].clone() } }
+pub fn State.look_now(s: State) -> str { if s.is_gone() || s.sheet >= s.model.book.sheets.len() { sheets.core.GENERAL } else { s.model.book.looks[s.model.book.sheets[s.sheet].look(s.active.row, s.active.column)].clone() } }
 
 /// Formats what is selected. A whole column stays formatted below its data too.
 priv fn State.give_look(mut s: State, code: str) {
     let b = s.block()
     let look = s.model.book.look_of(code)
     let bottom = if b.top == 0 && b.bottom > 0 && b.bottom + 1 >= s.rows() { std.u64.MAX } else { b.bottom }
+    s.remember(sheets.core.Place { bottom, ..b }, false)
     for j in b.left..=b.right {
         s.model.book.sheets[s.sheet].paint(j, b.top, bottom, look)
         // Dollar signs and decimals can need more room.
@@ -236,14 +252,6 @@ priv fn State.give_look(mut s: State, code: str) {
         for i in b.top..std.num.min(b.bottom + 1, b.top + 60) { most = std.f32.max(most, s.face_width(s.model.book.face(s.sheet, i, j)) + 26.0) }
         s.widths[j] = std.f32.max(s.widths[j], std.f32.min(most, 300.0))
     }
-}
-
-/// Does an edit and works out what follows from it. Returns what went wrong. `went` hears how far it is.
-pub fn make(mut m: sheets.core.Model, sheet: u64, edit: Edit, went: f32 -> ()) -> str {
-    let (note, at) = change(mut m, sheet, edit)
-    let r = sheets.core.Refresh { places: [at] }
-    while m.step(mut r, 100_000) { if r.share() is .Some(x) { went(x) } }
-    note
 }
 
 /// What goes `i` down and `j` across from where a block is pasted. A formula's cells move as far as it did.
@@ -256,28 +264,41 @@ priv fn pasted(rows: Vec<Vec<str>>, wide: u64, from: Option<Slot>, to: sheets.co
     sheets.core.moved(text, (to.top + i).to_i64() - (own.row + r).to_i64(), (to.left + j).to_i64() - (own.column + c).to_i64())
 }
 
-/// Does an edit without what follows from it. Returns what went wrong and the cells it changed.
-pub fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> (str, sheets.core.Place) {
-    let (note, at) = ("", sheets.core.Place { sheet, top: 0, left: 0, bottom: 0, right: 0 })
+/// The cells an edit changes.
+priv fn Edit.place(e: Edit, sheet: u64) -> sheets.core.Place {
+    match e {
+        .Set { row, column, .. } => sheets.core.Place { sheet, top: row, left: column, bottom: row, right: column },
+        .Fill { row, last, left, right } => sheets.core.Place { sheet, top: row, left, bottom: last, right },
+        .Clear(place) => place,
+        .Paste { at: to, rows, .. } => {
+            let wide: u64 = 1
+            for row in rows { wide = std.num.max(wide, row.len()) }
+            let tall = std.num.max(rows.len(), 1)
+            // It repeats over a selection that is a whole number of blocks each way.
+            let (down, across) = (to.bottom - to.top + 1, to.right - to.left + 1)
+            if down % tall != 0 || across % wide != 0 { down = tall; across = wide }
+            sheets.core.Place { sheet, top: to.top, left: to.left, bottom: to.top + down - 1, right: to.left + across - 1 }
+        },
+    }
+}
+
+/// Does an edit without what follows from it. Returns what went wrong.
+priv fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> str {
+    let (note, at) = ("", edit.place(sheet))
     match edit {
         .Set { row, column, text } => {
             let _ = try { m.set(sheet, row, column, text)? } catch { sheets.core.BadFormula { why, .. } => { note = why } }
-            at = sheets.core.Place { sheet, top: row, left: column, bottom: row, right: column }
         },
         .Fill { row, last, left, right } => {
             for j in left..=right { m.fill(sheet, row, j, last) }
-            at = sheets.core.Place { sheet, top: row, left, bottom: last, right }
         },
-        .Clear(place) => { m.clear(place); at = place },
+        .Clear(place) => m.clear(place),
         .Paste { at: to, rows, from } => {
             let wide: u64 = 0
             for row in rows { wide = std.num.max(wide, row.len()) }
             let tall = rows.len()
-            if tall == 0 || wide == 0 { return (note, at) }
-            // It repeats over a selection that is a whole number of blocks each way.
-            let (down, across) = (to.bottom - to.top + 1, to.right - to.left + 1)
-            if down % tall != 0 || across % wide != 0 { down = tall; across = wide }
-            if tall > 1 && down > tall && down * across > 1_000_000 { return ("That's too much to paste at once", at) }
+            if tall == 0 || wide == 0 { return note }
+            let (down, across) = (at.bottom - at.top + 1, at.right - at.left + 1)
             for j in 0..across {
                 let i: u64 = 0
                 while i < down {
@@ -298,26 +319,92 @@ pub fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> (str, sheets.
                     i = last + 1
                 }
             }
-            at = sheets.core.Place { sheet, top: to.top, left: to.left, bottom: to.top + down - 1, right: to.left + across - 1 }
         },
     }
-    (note, at)
+    note
 }
 
-pub fn State.edit(mut s: State, move edit: Edit) {
-    if s.is_busy { return }
-    s.note = ""
+/// Keeps how things are before they change, dropping the oldest when that is a lot.
+priv fn State.remember(mut s: State, at: sheets.core.Place, has_cells: bool) {
+    s.redos = []
+    s.undos.push(s.model.snapshot(at, has_cells))
+    let (all, from) = (0u64, s.undos.len())
+    while from > 0 {
+        all += s.undos[from - 1].size() + 100
+        if all > KEPT && from < s.undos.len() { break }
+        from -= 1
+    }
+    if from > 0 { s.undos = s.undos.slice(from, s.undos.len()) }
+}
+
+/// What was left to work out when something else changes.
+priv fn State.pause(mut s: State) -> Vec<sheets.core.Place> {
+    if move std.mem.replace(mut s.calc, .None) is .Some(own) { s.model.stop(own) } else { [] }
+}
+
+/// Starts working out what follows from these cells. A small book is done right away.
+priv fn State.follow(mut s: State, move places: Vec<sheets.core.Place>) {
+    s.calc = .Some(sheets.core.Refresh { places })
+    s.turns = 0
     let all: u64 = 0
     for one in s.model.book.sheets { all += one.rows }
-    if all < MANY {
-        s.note = make(mut s.model, s.sheet, edit, { _ => () })
-        if s.widths.is_empty() { s.measure() }
-        s.total()
-        return
-    }
+    if all < MANY { while s.step(100_000) {} }
+}
+
+/// Works out some more after an edit, up to `rows` rows. False once it is all done.
+pub fn State.step(mut s: State, rows: u64) -> bool {
+    if s.is_busy { return false }
+    let r = if move std.mem.replace(mut s.calc, .None) is .Some(own) { move own } else { return false }
+    if s.model.step(mut r, rows) { s.calc = .Some(move r); return true }
+    s.total()
+    s.settle()
+    if s.saves_next { s.start_save() }
+    false
+}
+
+priv fn State.start_save(mut s: State) {
+    s.saves_next = s.calc is .Some(_)
+    if s.saves_next { return }
     s.is_busy = true
-    s.doing = "Calculating"
-    s.jobs.push(.Edit { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, edit: move edit })
+    s.doing = "Saving"
+    s.share = .Some(0.0)
+    s.jobs.push(.Save { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, path: s.path.clone() })
+}
+
+/// `looks` are the formats that go along with a paste.
+pub fn State.edit(mut s: State, move edit: Edit, looks: Vec<Vec<u64>> = []) {
+    if s.is_busy { return }
+    s.note = ""
+    let at = edit.place(s.sheet)
+    if edit is .Paste { rows, .. } {
+        let (down, across) = (at.bottom - at.top + 1, at.right - at.left + 1)
+        if rows.len() > 1 && down > rows.len() && down * across > 1_000_000 { s.note = "That's too much to paste at once"; return }
+    }
+    let left = s.pause()
+    s.remember(at, true)
+    s.paste_looks(at, looks)
+    s.note = change(mut s.model, s.sheet, edit)
+    if s.widths.is_empty() { s.measure() }
+    left.push(at)
+    s.follow(move left)
+}
+
+/// Puts back what the last change replaced, or does it again, and shows where.
+priv fn State.go_back(mut s: State, is_redo: bool) {
+    let next = if is_redo { (try s.redos.pop()).ok() } else { (try s.undos.pop()).ok() }
+    let .Some(own) = move next else { return }
+    s.note = ""
+    let left = s.pause()
+    let (was, places) = s.model.restore(own)
+    if is_redo { s.undos.push(was) } else { s.redos.push(was) }
+    left.append_copy(places)
+    let at = own.at
+    if s.sheet != at.sheet { s.show_sheet(at.sheet) }
+    s.active = Slot { row: at.top, column: at.left }
+    s.head = Slot { row: std.num.max(std.num.min(at.bottom, std.num.max(s.rows(), 1) - 1), at.top), column: at.right }
+    if s.active.row < s.top || s.active.column < s.left || s.cell_spot(s.seen.w - BAR_W, s.seen.h - ROW_H) is .None { let to = s.active; s.reveal(to, s.seen) }
+    s.follow(move left)
+    s.total()
 }
 
 priv fn trouble(text: str) -> str { try { let _ = sheets.core.parse(text)?; "" } catch { sheets.core.BadFormula { why, .. } => why.clone() } }
@@ -543,7 +630,7 @@ priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmd
         .Delete | .Backspace => { let b = s.block(); s.edit(.Clear(b)) },
         .F { n } => if n == 2 { let text = s.model.text(s.sheet, s.active.row, s.active.column); s.begin(move text, mut cmds) },
         .Char { ch } => {
-            if ch == 'c' { s.take_copy() } else if ch == 'v' { s.wants_paste = true } else if ch == 'd' { let b = s.block(); if b.bottom > b.top { s.edit(.Fill { row: b.top, last: b.bottom, left: b.left, right: b.right }) } } else if ch == 'a' { s.active = Slot {}; s.head = Slot { row: std.num.max(s.rows(), 1) - 1, column: std.num.max(s.columns(), 1) - 1 }; s.total() } else if ch == 'o' { cmds.send(.Open) } else if ch == 's' { cmds.send(.Save) }
+            if ch == 'c' { s.take_copy() } else if ch == 'v' { s.wants_paste = true } else if ch == 'd' { let b = s.block(); if b.bottom > b.top { s.edit(.Fill { row: b.top, last: b.bottom, left: b.left, right: b.right }) } } else if ch == 'a' { s.active = Slot {}; s.head = Slot { row: std.num.max(s.rows(), 1) - 1, column: std.num.max(s.columns(), 1) - 1 }; s.total() } else if ch == 'o' { cmds.send(.Open) } else if ch == 's' { cmds.send(.Save) } else if ch == 'z' || ch == 'Z' { s.go_back(mods.shift) } else if ch == 'y' { s.go_back(true) }
         },
         _ => (),
     }
@@ -570,11 +657,9 @@ priv fn State.take_copy(mut s: State) {
 
 /// Puts copied formats where the cells are about to go.
 priv fn State.paste_looks(mut s: State, b: sheets.core.Place, looks: Vec<Vec<u64>>) {
-    if s.is_busy || looks.is_empty() { return }
+    if looks.is_empty() { return }
     let (tall, wide) = (looks.len(), looks[0].len())
     let (down, across) = (b.bottom - b.top + 1, b.right - b.left + 1)
-    if down % tall != 0 || across % wide != 0 { down = tall; across = wide }
-    if tall > 1 && down > tall && down * across > 1_000_000 { return }
     for j in 0..across {
         let i: u64 = 0
         while i < down {
@@ -590,7 +675,7 @@ pub fn State.paste(mut s: State, text: str) {
     let b = s.block()
     // What was copied here still has its formulas, unless something else was copied since.
     if s.clip is .Some(own) {
-        if own.text == text.replace("\r\n", "\n") { let (rows, from) = (own.rows.clone(), own.from); s.paste_looks(b, own.looks.clone()); s.edit(.Paste { at: b, rows, from: .Some(from) }); s.settle(); return }
+        if own.text == text.replace("\r\n", "\n") { let (rows, from) = (own.rows.clone(), own.from); let looks = own.looks.clone(); s.edit(.Paste { at: b, rows, from: .Some(from) }, looks); s.settle(); return }
     }
     s.edit(.Paste { at: b, rows: nako.ui.from_clipboard(text), from: .None })
     s.settle()
@@ -604,7 +689,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if s.is_busy { return }
     if s.has_looks && !(msg is .Looks | .Drag(_) | .Lift | .Focus | .Slide(_)) { s.has_looks = false; if msg is .Press { .. } { return } }
     match msg {
-        .Press { at, clicks, extends } => s.press(at, clicks, extends, mut cmds),
+        .Press { at, clicks, extends } => { s.seen = at; s.press(at, clicks, extends, mut cmds) },
         .Drag(at) => match s.hold {
             .None => (),
             .Bar => s.drag_bar(at),
@@ -628,7 +713,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if dx > 0.5 && s.left + 1 < s.column_room() { s.left += 1 } else if dx < -0.5 && s.left > 0 { s.left -= 1 }
             if s.draft is .Some(_) && !s.in_bar && s.cell_spot(at.w, at.h) is .None { s.in_bar = true; cmds.focus(field_id()) }
         },
-        .Key { key, mods, at } => s.key(key, mods, at, mut cmds),
+        .Key { key, mods, at } => { s.seen = at; s.key(key, mods, at, mut cmds) },
         // More can be typed before the field has the keyboard.
         .Type(text) => {
             if s.draft is .Some(_) { let own = s.field.selection; s.put(own.start(), own.end(), text); s.pointed = .None; cmds.focus(s.edit_id()) } else { s.begin(text.clone(), mut cmds) }
@@ -658,10 +743,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Cancel => if !s.hints().is_empty() { s.is_hinting = false } else { if s.is_away() { s.look_at(s.home) }; s.draft = .None; s.pointed = .None; s.note = ""; cmds.focus(grid_id()) },
         .Open => { s.is_busy = true; s.jobs.push(.Pick) },
         .Save => if s.apply() && !s.is_busy {
-            s.is_busy = true
-            s.doing = "Saving"
-            s.share = .Some(0.0)
-            s.jobs.push(.Save { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, path: s.path.clone() })
+            s.start_save()
         },
         .Fill => if s.apply() {
             // One cell goes down as far as the data does.
@@ -681,9 +763,14 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.give_look(code)
             cmds.focus(grid_id())
         },
+        .Undo => if s.apply() && !s.is_busy { s.go_back(false); cmds.focus(grid_id()) },
+        .Redo => if s.apply() && !s.is_busy { s.go_back(true); cmds.focus(grid_id()) },
     }
     s.settle()
 }
+
+/// Another book takes this one's place.
+pub fn State.forget(mut s: State) { s.calc = .None; s.saves_next = false; s.undos = []; s.redos = [] }
 
 pub fn State.hear(mut s: State, move news: News) {
     if news is .Went { doing, share } { s.doing = doing.clone(); s.share = .Some(share); return }
@@ -694,8 +781,8 @@ pub fn State.hear(mut s: State, move news: News) {
         .Went { .. } => (),
         .Nothing => (),
         .Failed(why) => { s.note = why },
-        .Opened { path, model } => { s.path = path; s.model = move model; s.note = ""; s.show_sheet(0) },
-        .Back { model, note } => { s.model = move model; s.note = note; if s.widths.len() < s.columns() { s.measure() }; s.total() },
+        .Opened { path, model } => { s.path = path; s.model = move model; s.note = ""; s.forget(); s.show_sheet(0) },
+        .Back { model, note } => { s.model = move model; s.note = note; s.total() },
     }
     s.settle()
 }

@@ -107,12 +107,27 @@ pub fn Sheet.paint(mut s: Sheet, column: u64, top: u64, bottom: u64, look: u64) 
         if n == 0 || s.looks[column][n - 1].look != look { s.looks[column].push(Run { from: top, look }) }
         return
     }
-    let under = if bottom == std.u64.MAX { look } else { s.look(bottom + 1, column) }
+    s.splice_looks(column, top, bottom, [Run { from: top, look }])
+}
+
+/// The runs of part of a column. The first starts at `top`.
+pub fn Sheet.looks_in(s: Sheet, column: u64, top: u64, bottom: u64) -> Vec<Run> {
+    let out: Vec<Run> = [Run { from: top, look: s.look(top, column) }]
+    if column < s.looks.len() { for r in s.looks[column] { if r.from > top && r.from <= bottom { out.push(r) } } }
+    out
+}
+
+/// Puts the runs `looks_in` gave back in their place.
+pub fn Sheet.splice_looks(mut s: Sheet, column: u64, top: u64, bottom: u64, runs: Vec<Run>) {
+    while s.looks.len() <= column { s.looks.push([]) }
     let (out, last): (Vec<Run>, u64) = ([], 0)
     for r in s.looks[column] { if r.from < top { out.push(r); last = r.look } }
-    if last != look { out.push(Run { from: top, look }) }
-    if under != look { out.push(Run { from: bottom + 1, look: under }) }
-    if bottom != std.u64.MAX { for r in s.looks[column] { if r.from > bottom + 1 { out.push(r) } } }
+    for r in runs { if r.look != last { out.push(r); last = r.look } }
+    if bottom != std.u64.MAX {
+        let under = s.look(bottom + 1, column)
+        if under != last { out.push(Run { from: bottom + 1, look: under }) }
+        for r in s.looks[column] { if r.from > bottom + 1 { out.push(r) } }
+    }
     s.looks[column] = move out
 }
 

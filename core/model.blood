@@ -9,9 +9,9 @@ pub struct Model { pub book: Book = Book {}, pub formulas: Vec<Formula> = [], pu
 /// Some cells of one sheet, the last row and column included.
 @derive(Copy)
 pub struct Place { pub sheet: u64, pub top: u64, pub left: u64, pub bottom: u64, pub right: u64 }
-priv fn Place.meets(a: Place, b: Place) -> bool { a.sheet == b.sheet && a.top <= b.bottom && b.top <= a.bottom && a.left <= b.right && b.left <= a.right }
+fn Place.meets(a: Place, b: Place) -> bool { a.sheet == b.sheet && a.top <= b.bottom && b.top <= a.bottom && a.left <= b.right && b.left <= a.right }
 
-priv fn Formula.covers(f: Formula) -> Place { Place { sheet: f.sheet, top: f.first, left: f.column, bottom: std.num.max(f.last, f.first + f.tall - 1), right: f.column + f.wide - 1 } }
+fn Formula.covers(f: Formula) -> Place { Place { sheet: f.sheet, top: f.first, left: f.column, bottom: std.num.max(f.last, f.first + f.tall - 1), right: f.column + f.wide - 1 } }
 
 /// Every cell a formula reads over all the rows it fills. `down` picks a single row of the fill.
 priv fn Model.reads(m: Model, f: Formula, down: Option<i64>) -> Vec<Place> {
@@ -68,7 +68,7 @@ pub fn Model.clear(mut m: Model, at: Place) {
     m.formulas = move kept
     m.blank(at)
 }
-priv fn Model.blank(mut m: Model, at: Place) {
+fn Model.blank(mut m: Model, at: Place) {
     if at.sheet >= m.book.sheets.len() { return }
     for j in at.left..std.num.min(at.right + 1, m.book.sheets[at.sheet].columns.len()) {
         for i in at.top..std.num.min(at.bottom + 1, m.book.sheets[at.sheet].columns[j].kinds.len()) { m.book.sheets[at.sheet].columns[j].kinds[i] = EMPTY; m.book.sheets[at.sheet].columns[j].values[i] = 0.0 }

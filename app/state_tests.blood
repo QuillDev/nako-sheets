@@ -187,3 +187,75 @@ test "a format goes on what is selected, is copied along, and leaves the values 
     s.tell(.Enter)
     assert face(s, 0, 0) == "7.0%" && s.see(0, 0) == "0.07"
 }
+
+priv fn State.enter_at(mut s: State, column: f32, row: f32, text: str) { s.click(column, row); s.tell(.Type(text.clone())); s.tell(.Enter) }
+
+test "undo takes back each kind of change and what followed from it, and redo does it again" {
+    let s = state()
+    s.enter_at(4.0, 0.0, "=SUM(A1:A3)")
+    s.enter_at(0.0, 0.0, "10")
+    assert s.see(0, 4) == "21"
+    s.click(0.0, 0.0)
+    s.click(1.0, 2.0, true)
+    s.press_key(.Delete)
+    assert s.see(0, 4) == "0" && s.see(2, 1) == ""
+    s.click(4.0, 0.0)
+    s.tell(.Look("0.00"))
+    s.tell(.Undo)
+    assert face(s, 0, 4) == "0"
+    s.tell(.Undo)
+    assert s.see(0, 4) == "21" && s.see(2, 1) == "8"
+    s.tell(.Undo)
+    assert s.see(0, 0) == "1" && s.see(0, 4) == "12"
+    s.tell(.Undo)
+    assert s.model.text(0, 0, 4) == "" && s.model.formulas.is_empty()
+    for _ in 0..5u64 { s.tell(.Redo) }
+    assert face(s, 0, 4) == "0.00" && s.see(2, 1) == "" && s.model.text(0, 0, 4) == "=SUM(A1:A3)"
+    // A new change leaves nothing to do again.
+    s.tell(.Undo)
+    s.enter_at(6.0, 0.0, "x")
+    assert s.redos.is_empty()
+}
+
+test "undo puts back a fill cut in two, a paste with its formats, and a result others were in the way of" {
+    let s = state()
+    s.enter_at(4.0, 0.0, "=A1*2")
+    s.click(4.0, 0.0)
+    s.tell(.Fill)
+    s.enter_at(4.0, 1.0, "99")
+    s.tell(.Undo)
+    assert s.see(1, 4) == "8" && s.model.text(0, 1, 4) == "=A2*2" && s.see(2, 4) == "14"
+    s.click(0.0, 0.0)
+    s.tell(.Look("0%"))
+    s.click(0.0, 0.0)
+    s.copy_paste((1.0, 0.0), (1.0, 2.0))
+    assert face(s, 2, 1) == "100%"
+    s.tell(.Undo)
+    assert face(s, 0, 1) == "2" && face(s, 2, 1) == "8"
+    s.enter_at(6.0, 0.0, "=UNIQUE(A1:A3)")
+    s.enter_at(6.0, 1.0, "mine")
+    assert s.see(0, 6) == "#SPILL!"
+    s.tell(.Undo)
+    assert s.see(0, 6) == "1" && s.see(1, 6) == "4" && s.see(2, 6) == "7"
+    s.tell(.Undo)
+    assert s.see(1, 6) == "" && s.see(0, 6) == ""
+}
+
+test "a big book stays on screen while it is worked out, and can change meanwhile" {
+    let s = state()
+    s.enter_at(4.0, 0.0, "=A1+1")
+    s.enter_at(5.0, 0.0, "=E1+1")
+    s.model.book.sheets[1].rows = 300_000
+    s.enter_at(0.0, 0.0, "10")
+    assert s.calc is .Some(_) && !s.is_gone() && s.see(0, 0) == "10"
+    s.enter_at(0.0, 1.0, "50")
+    while s.step(1) {}
+    assert s.see(0, 4) == "11" && s.see(0, 5) == "12"
+    s.enter_at(0.0, 0.0, "20")
+    let _ = s.step(1)
+    s.tell(.Undo)
+    s.tell(.Undo)
+    s.tell(.Undo)
+    while s.step(1) {}
+    assert s.see(0, 0) == "1" && s.see(1, 0) == "4" && s.see(0, 4) == "2" && s.see(0, 5) == "3"
+}

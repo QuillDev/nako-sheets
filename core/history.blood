@@ -1,0 +1,81 @@
+/// Takes edits back.
+namespace sheets.core
+
+/// How part of a sheet was before a change. `at` is what changed, and `looks` its formats by column. `cells` holds each of `places`, and `anchors` are where the formulas that change touched were written.
+pub struct Snapshot { pub at: Place, looks: Vec<Vec<Run>> = [], has_cells: bool = false, places: Vec<Place> = [], cells: Vec<Vec<Column>> = [], anchors: Vec<Place> = [], formulas: Vec<Formula> = [], rows: u64 = 0, columns: u64 = 0 }
+
+priv fn Formula.anchor(f: Formula) -> Place { Place { sheet: f.sheet, top: f.first, left: f.column, bottom: f.last, right: f.column } }
+priv fn Place.meets_any(p: Place, all: Vec<Place>) -> bool { for one in all { if p.meets(one) { return true } }; false }
+
+/// Keeps what a change to `at` can touch. Without `has_cells` only the formats change.
+pub fn Model.snapshot(m: Model, at: Place, has_cells: bool) -> Snapshot { m.keep(at, has_cells, [at], [at]) }
+
+priv fn Model.keep(m: Model, at: Place, has_cells: bool, places: Vec<Place>, anchors: Vec<Place>) -> Snapshot {
+    let s = m.book.sheets[at.sheet]
+    let out = Snapshot { at, has_cells, rows: s.rows, columns: s.columns.len() }
+    for j in at.left..=at.right { out.looks.push(s.looks_in(j, at.top, at.bottom)) }
+    if !has_cells { return out }
+    out.places = places.clone()
+    out.anchors = anchors.clone()
+    for f in m.formulas {
+        let is_near = f.anchor().meets_any(anchors) || f.covers().meets_any(places) || (if f.blocked is .Some(room) { room.meets_any(places) } else { false })
+        if !is_near { continue }
+        out.formulas.push(f.clone())
+        out.anchors.push(f.anchor())
+        // The rows of a fill outside the change keep their values.
+        if f.first == f.last { out.places.push(f.covers()) }
+    }
+    for p in out.places {
+        let own: Vec<Column> = []
+        for j in p.left..=p.right {
+            if j >= m.book.sheets[p.sheet].columns.len() { break }
+            let c = m.book.sheets[p.sheet].columns[j]
+            let end = std.num.min(p.bottom + 1, c.kinds.len())
+            let from = std.num.min(p.top, end)
+            own.push(Column { kinds: c.kinds.view_of()[from..end].to_vec(), values: c.values.view_of()[from..end].to_vec() })
+        }
+        out.cells.push(move own)
+    }
+    out
+}
+
+/// How many cells it holds.
+pub fn Snapshot.size(s: Snapshot) -> u64 { let n: u64 = 0; for own in s.cells { for c in own { n += c.kinds.len() } }; n }
+
+/// Puts a snapshot back. Returns one of how it was until now, and the cells to work out from.
+pub fn Model.restore(mut m: Model, s: Snapshot) -> (Snapshot, Vec<Place>) {
+    let now = m.keep(s.at, s.has_cells, s.places, s.anchors)
+    for j in s.at.left..=s.at.right { m.book.sheets[s.at.sheet].splice_looks(j, s.at.top, s.at.bottom, s.looks[j - s.at.left]) }
+    if !s.has_cells { return (now, []) }
+    let (kept, is_stale): (Vec<Formula>, bool) = ([], false)
+    for f in std.mem.take(mut m.formulas) {
+        let is_wide = f.tall * f.wide > 1
+        if f.anchor().meets_any(s.anchors) {
+            if f.is_new { is_stale = true }
+            if is_wide { m.blank(f.covers()) }
+        } else if is_wide && f.covers().meets_any(s.places) {
+            m.blank(f.covers())
+            kept.push(Formula { tall: 1, wide: 1, is_new: true, ..f.clone() })
+        } else { kept.push(f.clone()) }
+    }
+    // Values still being worked out can't be trusted.
+    for f in s.formulas { kept.push(Formula { is_new: f.is_new || is_stale, ..f.clone() }) }
+    m.formulas = move kept
+    for k in 0..s.places.len() {
+        let p = s.places[k]
+        m.blank(p)
+        for j in 0..s.cells[k].len() { for i in 0..s.cells[k][j].kinds.len() {
+            let kind = s.cells[k][j].kinds[i]
+            if kind != EMPTY { m.book.sheets[p.sheet].put(p.top + i, p.left + j, kind, s.cells[k][j].values[i]) }
+        } }
+    }
+    m.book.sheets[s.at.sheet].rows = s.rows
+    while m.book.sheets[s.at.sheet].columns.len() > s.columns { let _ = try m.book.sheets[s.at.sheet].columns.pop() }
+    (now, s.places.clone())
+}
+
+/// Stops working things out, so that more can change. What was left is worked out next time, along with what follows from these cells.
+pub fn Model.stop(mut m: Model, r: Refresh) -> Vec<Place> {
+    for i in r.queue { m.formulas[i].is_new = true }
+    r.places.clone()
+}

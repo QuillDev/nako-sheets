@@ -15,10 +15,9 @@ extern service Browser {
 
 /// `Csv` reads from the top, and `Parts` puts together what the helpers read.
 priv enum Load { None, New, Csv(sheets.core.CsvReader), Parts(sheets.core.Join) }
-priv struct Working { model: sheets.core.Model, refresh: sheets.core.Refresh, note: str }
 priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0 }
 
-priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, was_dark: bool, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None, working: Option<Working> = .None, files: Vec<sheets.core.Packed> = [] }
+priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, was_dark: bool, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None, files: Vec<sheets.core.Packed> = [] }
 
 priv const ROWS: u64 = 100_000
 priv const STEP: u64 = 512
@@ -59,7 +58,13 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { 
     for job in move std.mem.replace(mut p.state.jobs, []) { p.todo.push(move job); p.rests = 3; changed = true }
     // Slow work waits until the window has said it is working.
     if p.rests > 0 { p.rests -= 1 } else if p.work(now) { changed = true; let end = ui.WindowHost.now_ns() + (budget * 1e6).to_u64(); while p.has_more() && ui.WindowHost.now_ns() < end { let _ = p.work(now) } }
-    p.runner.set_idle_wait_ms(if p.state.is_busy { 1 } else { 30 })
+    if p.state.calc is .Some(_) {
+        p.state.turns += 1
+        changed = true
+        let end = ui.WindowHost.now_ns() + (budget * 1e6).to_u64()
+        while p.state.step(STEP) && ui.WindowHost.now_ns() < end {}
+    }
+    p.runner.set_idle_wait_ms(if p.state.is_busy || p.state.calc is .Some(_) { 1 } else { 30 })
     if changed { p.runner.invalidate_all() }
     1
 }
@@ -71,7 +76,7 @@ fn Page.hear(mut p: Page, move news: sheets.app.News) needs { ui.WindowHost } {
     p.runner.invalidate_all()
 }
 
-priv fn Page.has_more(p: Page) -> bool { p.working is .Some(_) || p.saving is .Some(_) }
+priv fn Page.has_more(p: Page) -> bool { p.saving is .Some(_) }
 
 /// Does the next bit of slow work. False when there is none.
 fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
@@ -90,13 +95,6 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         p.hear(.Back { model: move model, note: "Saved $name" })
         return true
     }
-    if move std.mem.replace(mut p.working, .None) is .Some(own) {
-        let w = move own
-        if w.model.step(mut w.refresh, STEP) { p.state.share = w.refresh.share(); p.working = .Some(move w); return true }
-        let Working { model, note, .. } = move w
-        p.hear(.Back { model: move model, note })
-        return true
-    }
     p.todo.reverse()
     let next = (try p.todo.pop()).ok()
     p.todo.reverse()
@@ -105,7 +103,6 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         // The page starts a load once a file is picked. Until then nothing is going on.
         .Pick => { Browser.pick(); p.hear(.Nothing) },
         .Open(_) => p.hear(.Nothing),
-        .Edit { model, sheet, edit } => { let m = move model; m.now = now; let (note, at) = sheets.app.change(mut m, sheet, edit); p.working = .Some(Working { model: move m, refresh: sheets.core.Refresh { places: [at] }, note }) },
         .Save { model, sheet, .. } => { p.saving = .Some(Saving { model: move model, sheet }) },
     }
     true
@@ -124,7 +121,7 @@ pub fn start(id: u64, name: [u8], size: f64) -> u32 {
         if p.state.is_busy { return 0 }
         p.state.is_busy = true
         // Two giant books don't fit in one tab.
-        if p.state.rows() > 200_000 { p.state.model = blank(); p.state.show_sheet(0) }
+        if p.state.rows() > 200_000 { p.state.model = blank(); p.state.forget(); p.state.show_sheet(0) }
         p.name = std.text.from_utf8_lossy(name)
         p.size = size.to_u64()
         p.fed = 0

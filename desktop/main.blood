@@ -62,7 +62,6 @@ priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sh
                 if picked is .Some(paths) { if paths.is_empty() { .Nothing } else { open(paths[0], news) } } else { .Failed("Can't show the file picker. Drop a file on the window instead.") }
             },
             .Open(path) => open(path, news),
-            .Edit { model, sheet, edit } => { let m = move model; m.now = today(); let note = sheets.app.make(mut m, sheet, edit, { x => let _ = news.send(.Went { doing: "Calculating", share: x }) }); .Back { model: move m, note } },
             .Save { model, sheet, path } => {
                 let name = free_name(path, home)
                 let note = try { save(model.book, sheet, name, { x => let _ = news.send(.Went { doing: "Saving", share: x }) })?; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }
@@ -110,6 +109,13 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
             if n is .Went { .. } { continue }
             let _ = r.send(mut s, ui.app.MAIN, .Focus) { mut s, move msg, mut c => s.on(msg, mut c) }
         }
+        if s.calc is .Some(_) {
+            s.turns += 1
+            changed = true
+            let end = ui.WindowHost.now_ns() + 12_000_000
+            while s.step(512) && ui.WindowHost.now_ns() < end {}
+        }
+        r.set_idle_wait_ms(if s.calc is .Some(_) { 1 } else { 30 })
         if changed { r.invalidate_all() }
     }
 }
