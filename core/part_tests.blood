@@ -1,0 +1,32 @@
+namespace sheets.core
+
+priv fn Part.sent(p: Part) -> Part { let out = std.bytes.Bytes.new(); p.pack(mut out); unpack(out.view_of()) }
+priv fn Book.csv(b: Book, sheet: u64) -> str { let out = std.bytes.Bytes.new(); b.write_csv(sheet, 0, b.sheets[sheet].rows, mut out); out.to_str() ?? "" }
+
+test "csv parts put back together are the same sheet, and a cut inside a cell shows" {
+    let text = "id,note\n1,a\n\n2,\"b, c\"\n3,a,2024-01-31\n"
+    let b = std.bytes.of_str(text)
+    for cut in 1..b.len() {
+        if b[cut - 1] != '\n' { continue }
+        let j = Join.new(["Sheet1"])
+        j.add(0, csv_part(b.view_of()[0..cut], 0, false).sent(), 0.5)?
+        j.add(0, csv_part(b.view_of()[cut..], ',', true).sent(), 0.5)?
+        assert j.done().csv(0) == read_csv(b, "Sheet1").csv(0)
+    }
+    assert !csv_part(std.bytes.of_str("a,\"one\n"), 0, false).sent().is_whole
+}
+
+test "workbook rows keep their places across parts and find their shared texts" {
+    let j = Join.new(["One"])
+    j.add_shared(shared_part(b"<si><t>a &amp; b</t></si><si><r><t>c</t></r><r><t>d</t></r></si>").sent())
+    j.add(0, cells_part(b"<row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c><c r=\"C1\"><v>2.5</v></c></row>", [])?.sent(), 0.5)?
+    j.add(0, cells_part(b"<row r=\"4\"><c r=\"A4\" s=\"1\"><v>45322</v></c><c r=\"B4\" t=\"s\"><v>0</v></c></row>", [false, true])?.sent(), 0.5)?
+    assert j.done().csv(0) == "cd,,2.5\n,,\n,,\n2024-01-31,a & b,\n"
+}
+
+test "rows without numbers follow the ones above" {
+    let j = Join.new(["One"])
+    j.add(0, cells_part(b"<row><c><v>1</v></c></row><row><c><v>2</v></c></row>", [])?, 0.5)?
+    j.add(0, cells_part(b"<row><c/><c><v>3</v></c></row>", [])?, 0.5)?
+    assert j.done().csv(0) == "1,\n2,\n,3\n"
+}

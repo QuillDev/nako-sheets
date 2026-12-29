@@ -1,0 +1,27 @@
+namespace sheets.worker
+
+extern service Helper {
+    /// What was read, packed for the page.
+    fn out(bytes: [u8]) = "sheets_out";
+    fn bad(why: [u8]) = "sheets_bad";
+}
+
+priv fn give(p: sheets.core.Part) needs { Helper } {
+    let out = std.bytes.Bytes.new()
+    p.pack(mut out)
+    Helper.out(out.view_of())
+}
+
+@export("sheets_csv")
+pub fn csv(b: [u8], mark: u32, is_last: u32) { provide { Helper } { give(sheets.core.csv_part(b, mark.to_u8(), is_last != 0)) } }
+
+@export("sheets_shared")
+pub fn shared(b: [u8]) { provide { Helper } { give(sheets.core.shared_part(b)) } }
+
+/// `dates` has a byte for each cell style, 1 for one that shows a date.
+@export("sheets_cells")
+pub fn cells(b: [u8], dates: [u8]) {
+    provide { Helper } {
+        match try sheets.core.cells_part(b, [d != 0 for d in dates]) { .Ok(p) => give(p), .Err(e) => Helper.bad(std.bytes.of_str(e.why)) }
+    }
+}

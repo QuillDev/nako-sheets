@@ -89,43 +89,88 @@ pub fn Model.fill(mut m: Model, sheet: u64, row: u64, column: u64, last: u64) {
     if c.kind != EMPTY { for i in row + 1..=last { m.book.sheets[sheet].put(i, column, c.kind, c.value) } }
 }
 
+/// Working out what follows from a change, a bit at a time. `rows` of `all` are done.
+pub struct Refresh { pub places: Vec<Place>, round: u64 = 0, queue: Vec<u64> = [], due: Vec<bool> = [], waits: Vec<u64> = [], after: Vec<Vec<u64>> = [], ready: Vec<u64> = [], k: u64 = 0, fill: Option<Fill> = .None, rows: u64 = 0, all: u64 = 0 }
+
+/// A formula being worked out down its rows. `k` of them are done.
+priv struct Fill { i: u64, f: Formula, w: Work, k: u64 = 0, goes_up: bool }
+
+/// How much is done, from 0 to 1. None when there is too little to say.
+pub fn Refresh.share(r: Refresh) -> Option<f32> { if r.all < 1000 { .None } else { .Some((r.rows.to_f64() / r.all.to_f64()).to_f32()) } }
+
 /// Works out the new formulas and every one that reads a changed cell, each after the ones it reads.
 pub fn Model.refresh(mut m: Model, changed: Vec<Place>) {
-    let places = changed.clone()
+    let r = Refresh { places: changed.clone() }
+    while m.step(mut r, 1_000_000) {}
+}
+
+/// Goes on for up to `rows` rows. False once everything is worked out.
+pub fn Model.step(mut m: Model, mut r: Refresh, rows: u64) -> bool {
+    if move std.mem.replace(mut r.fill, .None) is .Some(own) {
+        let fill = move own
+        let count = fill.f.last - fill.f.first + 1
+        let to = std.num.min(fill.k + rows, count)
+        m.fill_rows(mut fill, to)
+        r.rows += to - fill.k
+        fill.k = to
+        if to < count { r.fill = .Some(move fill) } else { m.finish(mut r, fill.i, false) }
+        return true
+    }
+    if r.k < r.ready.len() {
+        let i = r.ready[r.k]
+        r.k += 1
+        r.due[i] = false
+        let (tall, wide) = (m.formulas[i].tall, m.formulas[i].wide)
+        r.fill = m.work_out(i)
+        if r.fill is .None { m.finish(mut r, i, m.formulas[i].tall != tall || m.formulas[i].wide != wide) }
+        return true
+    }
+    // What is left reads itself in a ring.
+    for i in r.queue { if r.due[i] { m.circle(i) } }
     // A result that grows can reach cells other formulas read, so go round until nothing moves.
-    for _ in 0..10u64 {
-        let n = m.formulas.len()
-        let reads = [m.reads(f, .None) for f in m.formulas]
-        let covers = [f.covers() for f in m.formulas]
-        let due = [f.is_new for f in m.formulas]
-        for i in 0..n { for r in reads[i] { for p in places { if r.meets(p) { due[i] = true } } } }
-        for i in 0..n { if m.formulas[i].blocked is .Some(room) { for p in places { if room.meets(p) { due[i] = true } } } }
-        let queue: Vec<u64> = [i for i in 0..n if due[i]]
-        let at: u64 = 0
-        while at < queue.len() {
-            let own = covers[queue[at]]
-            at += 1
-            for i in 0..n { if due[i] { continue }; for r in reads[i] { if r.meets(own) { due[i] = true; queue.push(i); break } } }
-        }
-        if queue.is_empty() { return }
-        places = []
-        let waits: Vec<u64> = Vec.filled(n, 0)
-        let after: Vec<Vec<u64>> = [[] for _ in 0..n]
-        for i in queue { for j in queue { if i == j { continue }; for r in reads[i] { if r.meets(covers[j]) { waits[i] += 1; after[j].push(i); break } } } }
-        let ready: Vec<u64> = [i for i in queue if waits[i] == 0]
-        let k: u64 = 0
-        while k < ready.len() {
-            let i = ready[k]
-            k += 1
-            due[i] = false
-            let (tall, wide) = (m.formulas[i].tall, m.formulas[i].wide)
-            m.work_out(i)
-            if m.formulas[i].tall != tall || m.formulas[i].wide != wide { places.push(m.formulas[i].covers()) }
-            for j in after[i] { waits[j] -= 1; if waits[j] == 0 { ready.push(j) } }
-        }
-        // What is left reads itself in a ring.
-        for i in queue { if due[i] { m.circle(i) } }
-        if places.is_empty() { return }
+    if r.places.is_empty() || r.round == 10 { return false }
+    r.round += 1
+    m.plan(mut r)
+    !r.queue.is_empty()
+}
+
+priv fn Model.finish(m: Model, mut r: Refresh, i: u64, has_grown: bool) {
+    if has_grown { r.places.push(m.formulas[i].covers()) }
+    for j in r.after[i].clone() { r.waits[j] -= 1; if r.waits[j] == 0 { r.ready.push(j) } }
+}
+
+/// Finds the formulas to work out again, and which has to wait for which.
+priv fn Model.plan(m: Model, mut r: Refresh) {
+    let n = m.formulas.len()
+    let reads = [m.reads(f, .None) for f in m.formulas]
+    let covers = [f.covers() for f in m.formulas]
+    let due = [f.is_new for f in m.formulas]
+    for i in 0..n { for one in reads[i] { for p in r.places { if one.meets(p) { due[i] = true } } } }
+    for i in 0..n { if m.formulas[i].blocked is .Some(room) { for p in r.places { if room.meets(p) { due[i] = true } } } }
+    let queue: Vec<u64> = [i for i in 0..n if due[i]]
+    let at: u64 = 0
+    while at < queue.len() {
+        let own = covers[queue[at]]
+        at += 1
+        for i in 0..n { if due[i] { continue }; for one in reads[i] { if one.meets(own) { due[i] = true; queue.push(i); break } } }
+    }
+    r.waits = Vec.filled(n, 0)
+    r.after = [[] for _ in 0..n]
+    for i in queue { for j in queue { if i == j { continue }; for one in reads[i] { if one.meets(covers[j]) { r.waits[i] += 1; r.after[j].push(i); break } } } }
+    r.ready = [i for i in queue if r.waits[i] == 0]
+    for i in queue { r.all += m.formulas[i].last - m.formulas[i].first + 1 }
+    r.k = 0
+    r.places = []
+    r.due = move due
+    r.queue = move queue
+}
+
+priv fn Model.fill_rows(mut m: Model, mut fill: Fill, to: u64) {
+    for k in fill.k..to {
+        let r = if fill.goes_up { fill.f.last - k } else { fill.f.first + k }
+        let v = fill.w.run(mut m.book, fill.f.steps, r.to_i64() - fill.f.row.to_i64())
+        let c = full(m.book.at(v, 0, 0))
+        m.book.sheets[fill.f.sheet].put(r, fill.f.column, c.kind, c.value)
     }
 }
 
@@ -136,29 +181,22 @@ priv fn Model.circle(mut m: Model, i: u64) {
     for r in first..=last { m.book.sheets[sheet].put(r, column, c.kind, c.value) }
 }
 
-priv fn Model.work_out(mut m: Model, i: u64) {
+/// Works out one formula, or returns the rows to do when it is filled.
+priv fn Model.work_out(mut m: Model, i: u64) -> Option<Fill> {
     let f = m.formulas[i].clone()
-    if f.sheet >= m.book.sheets.len() { return }
+    if f.sheet >= m.book.sheets.len() { return .None }
     // A fill can read its own column above it, going down, or below it, going up.
     let (reads_up, reads_down) = (false, false)
     for r in [f.first, f.last] {
         for p in m.reads(f, .Some(r.to_i64() - f.row.to_i64())) {
             if p.sheet != f.sheet || f.column < p.left || f.column > p.right { continue }
-            if p.bottom < r { reads_up = true } else if p.top > r { reads_down = true } else { m.circle(i); return }
+            if p.bottom < r { reads_up = true } else if p.top > r { reads_down = true } else { m.circle(i); return .None }
         }
     }
-    if reads_up && reads_down && f.last > f.first { m.circle(i); return }
+    if reads_up && reads_down && f.last > f.first { m.circle(i); return .None }
     let w = Work { here: f.sheet, now: m.now, is_filling: f.last > f.first }
     m.formulas[i].is_new = false
-    if f.last > f.first {
-        for k in 0..=f.last - f.first {
-            let r = if reads_down { f.last - k } else { f.first + k }
-            let v = w.run(mut m.book, f.steps, r.to_i64() - f.row.to_i64())
-            let c = full(m.book.at(v, 0, 0))
-            m.book.sheets[f.sheet].put(r, f.column, c.kind, c.value)
-        }
-        return
-    }
+    if f.last > f.first { return .Some(Fill { i, f, w, goes_up: reads_down }) }
     m.blank(f.covers())
     m.formulas[i].blocked = .None
     let v = w.run(mut m.book, f.steps, f.first.to_i64() - f.row.to_i64())
@@ -171,7 +209,7 @@ priv fn Model.work_out(mut m: Model, i: u64) {
                 m.formulas[i].blocked = .Some(Place { sheet: f.sheet, top: f.first, left: f.column, bottom: f.first + tall - 1, right: f.column + wide - 1 })
                 m.formulas[i].tall = 1
                 m.formulas[i].wide = 1
-                return
+                return .None
             }
         }
     }
@@ -181,6 +219,7 @@ priv fn Model.work_out(mut m: Model, i: u64) {
     for r in 0..tall { for c in 0..wide { let own = cells[r * wide + c]; m.book.sheets[f.sheet].put(f.first + r, f.column + c, own.kind, own.value) } }
     m.formulas[i].tall = tall
     m.formulas[i].wide = wide
+    .None
 }
 /// A formula that finds nothing in a cell shows zero.
 priv fn full(c: Cell) -> Cell { if c.kind == EMPTY { number(0.0) } else { c } }

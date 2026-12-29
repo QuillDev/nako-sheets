@@ -116,8 +116,16 @@ pub fn State.total(mut s: State) {
     s.totals = "Sum ${nako.ui.digits(sum, 2, true)}   Average ${nako.ui.digits(sum / t.count.to_f64(), 2, true)}   Count ${nako.ui.digits(t.filled.to_f64(), 0, true)}"
 }
 
-/// Does an edit and works out what follows from it. Returns what went wrong.
-pub fn make(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> str {
+/// Does an edit and works out what follows from it. Returns what went wrong. `went` hears how far it is.
+pub fn make(mut m: sheets.core.Model, sheet: u64, edit: Edit, went: f32 -> ()) -> str {
+    let (note, at) = change(mut m, sheet, edit)
+    let r = sheets.core.Refresh { places: [at] }
+    while m.step(mut r, 100_000) { if r.share() is .Some(x) { went(x) } }
+    note
+}
+
+/// Does an edit without what follows from it. Returns what went wrong and the cells it changed.
+pub fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> (str, sheets.core.Place) {
     let (note, at) = ("", sheets.core.Place { sheet, top: 0, left: 0, bottom: 0, right: 0 })
     match edit {
         .Set { row, column, text } => {
@@ -138,15 +146,14 @@ pub fn make(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> str {
             at = sheets.core.Place { sheet, top: row, left: column, bottom: row + std.num.max(rows.len(), 1) - 1, right: column + wide - 1 }
         },
     }
-    m.refresh([at])
-    note
+    (note, at)
 }
 
 pub fn State.edit(mut s: State, move edit: Edit) {
     if s.is_busy { return }
     s.note = ""
     if s.rows() < MANY {
-        s.note = make(mut s.model, s.sheet, edit)
+        s.note = make(mut s.model, s.sheet, edit, { _ => () })
         if s.widths.is_empty() { s.measure() }
         s.total()
         return

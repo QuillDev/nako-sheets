@@ -58,7 +58,7 @@ priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sh
                 if picked is .Some(paths) { if paths.is_empty() { .Nothing } else { open(paths[0], news) } } else { .Failed("Can't show the file picker. Drop a file on the window instead.") }
             },
             .Open(path) => open(path, news),
-            .Edit { model, sheet, edit } => { let m = move model; m.now = today(); let note = sheets.app.make(mut m, sheet, edit); .Back { model: move m, note } },
+            .Edit { model, sheet, edit } => { let m = move model; m.now = today(); let note = sheets.app.make(mut m, sheet, edit, { x => let _ = news.send(.Went { doing: "Calculating", share: x }) }); .Back { model: move m, note } },
             .Save { model, sheet, path } => {
                 let name = free_name(path, home)
                 let note = try { save(model.book, sheet, name, { x => let _ = news.send(.Went { doing: "Saving", share: x }) })?; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }

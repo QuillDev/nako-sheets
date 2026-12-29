@@ -1,0 +1,6 @@
+/// Reads pieces of a file for the browser version. The page runs one of these on each core.
+Package {
+    name: "sheets.worker"
+    ffi: Ffi { symbols: ["sheets_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+    deps: [Dep { name: "sheets.core" }]
+}

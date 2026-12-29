@@ -9,10 +9,10 @@ priv const WINDOW: u64 = 32768
 struct Codes { table: Vec<u16> = [], bits: u64 = 0 }
 
 @derive(Copy, Eq)
-enum Part { Header, Stored, Coded, Done }
+enum Stage { Header, Stored, Coded, Done }
 
 /// `out` holds what is unpacked and not dropped yet, with at least the last 32 KB kept for repeats.
-pub struct Inflate { pub out: Vec<u8> = [], at: u64 = 0, held: u64 = 0, count: u64 = 0, block: Part = .Header, is_last: bool = false, stored: u64 = 0, letters: Codes = Codes {}, distances: Codes = Codes {} }
+pub struct Inflate { pub out: Vec<u8> = [], at: u64 = 0, held: u64 = 0, count: u64 = 0, block: Stage = .Header, is_last: bool = false, stored: u64 = 0, letters: Codes = Codes {}, distances: Codes = Codes {} }
 
 priv const LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
 priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
@@ -150,9 +150,6 @@ priv fn Inflate.coded(mut z: Inflate, input: [u8], want: u64, letters: Codes, di
     false
 }
 
-/// How many packed bytes are read.
-pub fn Inflate.taken(z: Inflate) -> u64 { z.at }
-
 /// Lets go of what has been read, and returns where reading goes on from.
 pub fn Inflate.drop(mut z: Inflate, read: u64) -> u64 {
     let n = z.out.len()
@@ -164,27 +161,42 @@ pub fn Inflate.drop(mut z: Inflate, read: u64) -> u64 {
     read - from
 }
 
-/// One file in a zip.
-pub struct Packed { pub path: str, pub from: u64, pub size: u64, pub is_deflated: bool }
+/// One file in a zip. `local` is where its own header is, and `full` its size unpacked.
+pub struct Packed { pub path: str, pub local: u64, pub size: u64, pub full: u64, pub is_deflated: bool }
 
 priv fn le(b: [u8], at: u64, n: u64) -> u64 fails { BadFile } {
-    if at + n > b.len() { fail BadFile { why: "The file ends early" } }
+    if at > b.len() || n > b.len() - at { fail BadFile { why: "The file ends early" } }
     let own: u64 = 0
     for i in 0..n { own = own | (b[at + i].to_u64() << (i * 8)) }
     own
 }
 
-/// What a zip holds, read from its directory at the end.
-pub fn packed(b: [u8]) -> Vec<Packed> fails { BadFile } {
+/// The packed bytes of one file, out of the whole zip.
+pub fn Packed.data(f: Packed, b: [u8]) -> (u64, u64) fails { BadFile } {
+    let from = f.local + 30 + le(b, f.local + 26, 2)? + le(b, f.local + 28, 2)?
+    if from > b.len() || f.size > b.len() - from { fail BadFile { why: "The file ends early" } }
+    (from, from + f.size)
+}
+
+/// What a zip holds, or where to read from when its directory starts before the bytes given.
+pub enum Listing { Files(Vec<Packed>), From(u64) }
+
+/// Reads a zip's directory from the end of the file. `b` starts at `start` in it.
+pub fn directory(b: [u8], start: u64) -> Listing fails { BadFile } {
     if b.len() < 22 { fail BadFile { why: "The file ends early" } }
     let end = b.len() - 22
     while le(b, end, 4)? != 0x06054b50 { if end == 0 || b.len() - end > 65600 { fail BadFile { why: "This isn't an xlsx file" } }; end -= 1 }
     let (count, at) = (le(b, end + 10, 2)?, le(b, end + 16, 4)?)
-    if (count == 0xffff || at == 0xffffffff) && end >= 20 && le(b, end - 20, 4)? == 0x07064b50 {
-        let far = le(b, end - 12, 8)?
-        count = le(b, far + 32, 8)?
-        at = le(b, far + 48, 8)?
+    if (count == 0xffff || at == 0xffffffff) && end >= 20 {
+        if le(b, end - 20, 4)? == 0x07064b50 {
+            let far = le(b, end - 12, 8)?
+            if far < start { return .From(far) }
+            count = le(b, far - start + 32, 8)?
+            at = le(b, far - start + 48, 8)?
+        }
     }
+    if at < start { return .From(at) }
+    at -= start
     let out: Vec<Packed> = []
     for _ in 0..count {
         if le(b, at, 4)? != 0x02014b50 { fail BadFile { why: "The file is damaged" } }
@@ -198,17 +210,15 @@ pub fn packed(b: [u8]) -> Vec<Packed> fails { BadFile } {
             let n = le(b, i + 2, 2)?
             if le(b, i, 2)? == 1 {
                 let j = i + 4
-                if full == 0xffffffff { j += 8 }
+                if full == 0xffffffff { full = le(b, j, 8)?; j += 8 }
                 if size == 0xffffffff { size = le(b, j, 8)?; j += 8 }
                 if local == 0xffffffff { local = le(b, j, 8)? }
             }
             i += 4 + n
         }
-        let from = local + 30 + le(b, local + 26, 2)? + le(b, local + 28, 2)?
-        if from > b.len() || size > b.len() - from { fail BadFile { why: "The file ends early" } }
         if method != 0 && method != 8 { fail BadFile { why: "The file is packed in a way this can't read" } }
-        out.push(Packed { path: std.text.from_utf8_lossy(b[at + 46..at + 46 + name]), from, size, is_deflated: method == 8 })
+        out.push(Packed { path: std.text.from_utf8_lossy(b[at + 46..at + 46 + name]), local, size, full, is_deflated: method == 8 })
         at += 46 + name + extra + note
     }
-    out
+    .Files(out)
 }

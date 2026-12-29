@@ -86,29 +86,37 @@ priv fn text_in(b: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
-struct Loading { row: u64 = 0, column: u64 = 0, shared: Vec<u32> = [], dates: Vec<bool> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+/// `base` is the first row with something in it, which the sheet being read starts from. `is_known` once a row said its number.
+struct Loading { row: u64 = 0, column: u64 = 0, base: Option<u64> = .None, is_known: bool = false, has_known: bool = false, has_loose: bool = false, dates: Vec<bool> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
 
-/// Reads whole items from `b` and returns how far it got. Something cut off at the end waits for the next piece.
-priv fn shared_in(b: [u8], from: u64, mut l: Loading, mut texts: Texts) -> u64 {
-    let i = from
+priv fn Loading.put(mut l: Loading, mut s: Sheet, kind: u8, value: f64) fails { BadFile } {
+    let base = l.base ?? l.row
+    if l.row < base { fail BadFile { why: "The rows in this file are out of order" } }
+    l.base = .Some(base)
+    if l.is_known { l.has_known = true } else { l.has_loose = true }
+    s.put(l.row - base, l.column, kind, value)
+}
+
+priv fn shared_in(b: [u8], mut s: Sheet, mut texts: Texts) {
+    let (i, text) = (0u64, std.bytes.Bytes.new())
     loop {
         let start = find(b, i, b"<si")
-        if start >= b.len() { return std.num.max(i, if b.len() > 2 { b.len() - 2 } else { 0 }) }
         let open = find(b, start, b">")
-        if open >= b.len() { return start }
-        l.text.clear()
-        let end = open + 1
+        if open >= b.len() { return }
+        text.clear()
+        i = open + 1
         if b[open - 1] != '/' {
             let to = find(b, open, b"</si>")
-            if to >= b.len() { return start }
-            text_in(b[open + 1..to], mut l.text)
-            end = to + 5
+            if to >= b.len() { return }
+            text_in(b[open + 1..to], mut text)
+            i = to + 5
         }
-        l.shared.push(texts.add(l.text.view_of()).to_u32())
-        i = end
+        let id = texts.add(text.view_of())
+        s.put(s.rows, 0, TEXT, id.to_f64())
     }
 }
 
+/// Reads whole cells from `b` and returns how far it got.
 priv fn cells_in(b: [u8], from: u64, mut l: Loading, mut s: Sheet, mut texts: Texts) -> u64 fails { BadFile } {
     let i = from
     loop {
@@ -120,7 +128,7 @@ priv fn cells_in(b: [u8], from: u64, mut l: Loading, mut s: Sheet, mut texts: Te
             let end = find(b, i, b">")
             if end >= b.len() { return i }
             let (x, y) = attribute(b[i..end], b"r")
-            if y > x { l.row = whole(b[i + x..i + y])? - 1 }
+            if y > x { l.row = whole(b[i + x..i + y])? - 1; l.is_known = true }
             l.column = 0
             i = end + 1
             if b[end - 1] == '/' { l.row += 1 }
@@ -153,6 +161,7 @@ priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts:
         if column == 0 { fail BadFile { why: "The file is damaged" } }
         l.column = column - 1
         l.row = whole(tag[at..y])? - 1
+        l.is_known = true
     }
     if body.is_empty() { return }
     let (t0, t1) = attribute(tag, b"t")
@@ -161,7 +170,7 @@ priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts:
         l.text.clear()
         text_in(body, mut l.text)
         let id = texts.add(l.text.view_of())
-        s.put(l.row, l.column, TEXT, id.to_f64())
+        l.put(mut s, TEXT, id.to_f64())?
         return
     }
     let open = find(body, 0, b"<v")
@@ -173,31 +182,30 @@ priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts:
     if kind == 's' {
         let id: u64 = 0
         for c in v { if c < '0' || c > '9' || id > 4_294_967_295 { fail BadFile { why: "The file is damaged" } }; id = id * 10 + (c - '0').to_u64() }
-        if id >= l.shared.len() { fail BadFile { why: "The file is damaged" } }
-        s.put(l.row, l.column, TEXT, l.shared[id].to_f64())
-    } else if kind == 'b' { s.put(l.row, l.column, BOOL, if v[0] == '1' { 1.0 } else { 0.0 }) } else if kind == 'n' {
+        l.put(mut s, SHARED, id.to_f64())?
+    } else if kind == 'b' { l.put(mut s, BOOL, if v[0] == '1' { 1.0 } else { 0.0 })? } else if kind == 'n' {
         let (s0, s1) = attribute(tag, b"s")
         let style: u64 = 0
         for c in tag[s0..s1] { if c >= '0' && c <= '9' && style < 1_000_000 { style = style * 10 + (c - '0').to_u64() } }
         let is_date = style < l.dates.len() && l.dates[style]
         let number = number_in(v) ?? fail BadFile { why: "The file is damaged" }
-        s.put(l.row, l.column, if is_date { DATE } else { NUMBER }, number)
+        l.put(mut s, if is_date { DATE } else { NUMBER }, number)?
     } else {
         l.text.clear()
         unescape(v, mut l.text)
         let id = texts.add(l.text.view_of())
-        s.put(l.row, l.column, if kind == 'e' { ERROR } else { TEXT }, id.to_f64())
+        l.put(mut s, if kind == 'e' { ERROR } else { TEXT }, id.to_f64())?
     }
 }
 
 /// All of a small part, such as the list of sheets.
-priv fn part(b: [u8], files: Vec<Packed>, path: str) -> Vec<u8> fails { BadFile } {
+priv fn small(b: [u8], files: Vec<Packed>, path: str) -> Vec<u8> fails { BadFile } {
     for f in files {
         if f.path != path { continue }
-        let input = b[f.from..f.from + f.size]
-        if !f.is_deflated { return input.to_vec() }
+        let (from, to) = f.data(b)?
+        if !f.is_deflated { return b[from..to].to_vec() }
         let z = Inflate {}
-        while z.more(input, z.out.len() + PIECE)? { if z.out.len() > 268_435_456 { fail BadFile { why: "The file is damaged" } } }
+        while z.more(b[from..to], z.out.len() + PIECE)? { if z.out.len() > 268_435_456 { fail BadFile { why: "The file is damaged" } } }
         return std.mem.take(mut z.out)
     }
     []
@@ -239,86 +247,135 @@ priv fn is_date_look(look: str) -> bool {
     false
 }
 
-/// A part of the file still to read: the shared texts, or a sheet by name.
-struct Piece { file: u64, name: str, is_shared: bool = false }
+/// Where a workbook keeps things: its shared texts and sheets by their places in the list of files, and which styles show a date.
+pub struct Outline { pub shared: Option<u64> = .None, pub sheets: Vec<(str, u64)> = [], pub dates: Vec<bool> = [] }
 
-/// Reads a workbook a few megabytes at a time. Every call takes the same file.
-pub struct XlsxReader { book: Book = Book {}, files: Vec<Packed> = [], parts: Vec<Piece> = [], at: u64 = 0, l: Loading = Loading {}, sheet: Sheet = Sheet {}, z: Inflate = Inflate {}, read: u64 = 0 }
-
-pub fn XlsxReader.open(b: [u8]) -> XlsxReader fails { BadFile } {
-    let r = XlsxReader { files: packed(b)? }
-    let list = part(b, r.files, "xl/workbook.xml")?
+/// Takes `xl/workbook.xml`, `xl/_rels/workbook.xml.rels` and `xl/styles.xml`.
+pub fn outline(files: Vec<Packed>, list: [u8], links: [u8], styles: [u8]) -> Outline fails { BadFile } {
     if list.is_empty() { fail BadFile { why: "This isn't an xlsx file" } }
-    let links = part(b, r.files, "xl/_rels/workbook.xml.rels")?
-    r.l.dates = dates_in(part(b, r.files, "xl/styles.xml")?)
     // Old Mac workbooks count days from 1904.
     let is_1904 = find(list, 0, b"date1904=\"1\"") < list.len() || find(list, 0, b"date1904=\"true\"") < list.len()
     if is_1904 { fail BadFile { why: "This workbook counts dates from 1904, which this can't read yet" } }
-    for k in 0..r.files.len() { if r.files[k].path == "xl/sharedStrings.xml" { r.parts.push(Piece { file: k, name: "", is_shared: true }) } }
-    let sheets: u64 = 0
+    let out = Outline { shared: files.find_index({ f => f.path == "xl/sharedStrings.xml" }), dates: dates_in(styles) }
     let i = find(list, 0, b"<sheet ")
     while i < list.len() {
         let end = find(list, i, b">")
-        let tag = list.view_of()[i..end]
+        let tag = list[i..end]
         let (name, id) = (own(tag, b"name"), own(tag, b"r:id"))
         i = find(list, end, b"<sheet ")
         let path: str = ""
         let j = find(links, 0, b"<Relationship ")
         while j < links.len() {
             let stop = find(links, j, b">")
-            let link = links.view_of()[j..stop]
+            let link = links[j..stop]
             if own(link, b"Id") == id { path = own(link, b"Target") }
             j = find(links, stop, b"<Relationship ")
         }
         path = if path.starts_with("/") { path[1..].clone() } else { "xl/$path" }
         if !path.contains("worksheets/") { continue }
-        let file = r.files.find_index({ f => f.path == path }) ?? fail BadFile { why: "The file is damaged" }
-        r.parts.push(Piece { file, name: move name })
-        sheets += 1
+        let file = files.find_index({ f => f.path == path }) ?? fail BadFile { why: "The file is damaged" }
+        out.sheets.push((name, file))
     }
-    if sheets == 0 { fail BadFile { why: "This workbook has no sheets" } }
-    r
+    if out.sheets.is_empty() { fail BadFile { why: "This workbook has no sheets" } }
+    out
 }
 
-/// Reads the next piece. False once everything is read.
-pub fn XlsxReader.step(mut r: XlsxReader, b: [u8]) -> bool fails { BadFile } {
-    if r.at >= r.parts.len() { return false }
-    let (file, is_shared) = (r.parts[r.at].file, r.parts[r.at].is_shared)
-    let input = b[r.files[file].from..r.files[file].from + r.files[file].size]
-    let going = false
-    if r.files[file].is_deflated {
-        going = r.z.more(input, r.z.out.len() + PIECE)?
-        r.read = if is_shared { shared_in(r.z.out, r.read, mut r.l, mut r.book.texts) } else { cells_in(r.z.out, r.read, mut r.l, mut r.sheet, mut r.book.texts)? }
-        r.read = r.z.drop(r.read)
-    } else if is_shared { let _ = shared_in(input, 0, mut r.l, mut r.book.texts) } else { let _ = cells_in(input, 0, mut r.l, mut r.sheet, mut r.book.texts)? }
-    if going { return true }
-    if !is_shared {
-        r.sheet.name = r.parts[r.at].name.clone()
-        r.book.sheets.push(std.mem.replace(mut r.sheet, Sheet {}))
+/// How much of one file is unpacked before its rows are handed out.
+priv const ROUND: u64 = 16_777_216
+
+/// One file being unpacked. `ready` holds whole rows, a few megabytes each.
+priv struct Flow { sheet: Option<u64>, from: u64, to: u64, full: u64, is_deflated: bool, z: Inflate = Inflate {}, read: u64 = 0, ready: Vec<Vec<u8>> = [], is_done: bool = false }
+
+/// Something for one core to do.
+priv enum Chore { Unpack(Flow), Read { flow: u64, bytes: Vec<u8>, got: Option<Part> }, Bad(str) }
+
+priv fn Flow.go(mut f: Flow, b: [u8]) fails { BadFile } {
+    let tag: Vec<u8> = if f.sheet is .Some(_) { std.bytes.of_str("<row") } else { std.bytes.of_str("<si") }
+    if !f.is_deflated {
+        let at = f.from
+        while at < f.to {
+            let end = std.num.min(at + PIECE, f.to)
+            if end < f.to { let cut = cut_before(b[at..end], tag); if cut > 0 { end = at + cut } else { end = f.to } }
+            f.ready.push(b[at..end].to_vec())
+            at = end
+        }
+        f.is_done = true
+        return
     }
-    r.at += 1
-    r.z = Inflate {}
-    r.read = 0
-    r.l.row = 0
-    r.l.column = 0
-    r.at < r.parts.len()
+    let input = b[f.from..f.to]
+    let made: u64 = 0
+    while made < ROUND && !f.is_done {
+        let had = f.z.out.len()
+        f.is_done = !f.z.more(input, had + PIECE)?
+        made += f.z.out.len() - had
+        let end = f.z.out.len()
+        if !f.is_done { end = f.read + cut_before(f.z.out.view_of()[f.read..], tag) }
+        if end > f.read { f.ready.push(f.z.out.view_of()[f.read..end].to_vec()); f.read = end }
+        f.read = f.z.drop(f.read)
+    }
 }
 
-/// How much is read, from 0 to 1.
-pub fn XlsxReader.share(r: XlsxReader) -> f32 {
-    let (done, all) = (r.z.taken(), 0u64)
-    for i in 0..r.parts.len() {
-        let size = r.files[r.parts[i].file].size
-        all += size
-        if i < r.at { done += size }
-    }
-    if all == 0 { 1.0 } else { (done.to_f64() / all.to_f64()).to_f32() }
+priv fn Chore.go(mut c: Chore, b: [u8], dates: Vec<bool>) {
+    c = try {
+        match move std.mem.replace(mut c, Chore.Bad("")) {
+            .Unpack(flow) => { let f = move flow; f.go(b)?; Chore.Unpack(move f) },
+            .Read { flow, bytes, .. } => { let got = if flow == std.u64.MAX { shared_part(bytes) } else { cells_part(bytes, dates)? }; Chore.Read { flow, bytes: move bytes, got: .Some(move got) } },
+            other => move other,
+        }
+    } catch { BadFile { why } => Chore.Bad(why.clone()) }
 }
 
-pub fn XlsxReader.book(mut r: XlsxReader) -> Book { std.mem.replace(mut r.book, Book {}) }
-
-pub fn read_xlsx(b: [u8]) -> Book fails { BadFile } {
-    let r = XlsxReader.open(b)?
-    while r.step(b)? {}
-    r.book()
+/// Reads a workbook on every core. Each file is unpacked by one, while others read the rows it already has.
+pub fn read_xlsx(b: [u8], went: f32 -> ()) -> Book needs { std.tasks.Tasks } fails { BadFile } {
+    let files = match directory(b, 0)? { .Files(list) => list.clone(), .From(_) => fail BadFile { why: "The file is damaged" } }
+    let o = outline(files, small(b, files, "xl/workbook.xml")?, small(b, files, "xl/_rels/workbook.xml.rels")?, small(b, files, "xl/styles.xml")?)?
+    let j = Join.new([s.0.clone() for s in o.sheets])
+    let waiting: Vec<Flow> = []
+    let (all, done) = (0u64, 0u64)
+    for k in 0..o.sheets.len() {
+        let f = files[o.sheets[k].1].clone()
+        let (from, to) = f.data(b)?
+        waiting.push(Flow { sheet: .Some(k), from, to, full: f.full, is_deflated: f.is_deflated })
+        all += f.full
+    }
+    waiting.reverse()
+    let width = std.tasks.Tasks.width()
+    let chores: Vec<Chore> = []
+    // The shared texts come first, since every sheet looks its own up in them.
+    let is_sharing = false
+    if o.shared is .Some(k) {
+        let f = files[k].clone()
+        let (from, to) = f.data(b)?
+        chores.push(.Unpack(Flow { sheet: .None, from, to, full: f.full, is_deflated: f.is_deflated }))
+        all += f.full
+        is_sharing = true
+    }
+    loop {
+        if !is_sharing { while chores.len() < width { if (try waiting.pop()).ok() is .Some(f) { chores.push(.Unpack(f.clone())) } else { break } } }
+        if chores.is_empty() { break }
+        std.tasks.par_for_chunks_mut(mut chores, 1) { _i, mut some => some[0].go(b, o.dates) }
+        let next: Vec<Chore> = []
+        for chore in move std.mem.take(mut chores) {
+            match move chore {
+                .Bad(why) => fail BadFile { why },
+                .Unpack(flow) => {
+                    let f = move flow
+                    let id = f.sheet ?? std.u64.MAX
+                    for bytes in move std.mem.take(mut f.ready) { next.push(.Read { flow: id, bytes: move bytes, got: .None }) }
+                    if !f.is_done { next.push(.Unpack(move f)) }
+                },
+                .Read { flow, bytes, got, .. } => {
+                    let .Some(part) = move got else { fail BadFile { why: "The file is damaged" } }
+                    done += bytes.len()
+                    if flow == std.u64.MAX { j.add_shared(part); continue }
+                    let share = bytes.len().to_f64() / std.num.max(files[o.sheets[flow].1].full, 1).to_f64()
+                    j.add(flow, part, share)?
+                },
+            }
+        }
+        chores = move next
+        if chores.is_empty() { is_sharing = false }
+        went((done.to_f64() / std.num.max(all, 1).to_f64()).to_f32())
+    }
+    j.done()
 }

@@ -1,7 +1,7 @@
 /// Giant spreadsheets. Windows and drawing come from the pinned nako-native.
 Workspace {
     members: [
-        "core", "app", "cli", "desktop", "web",
+        "core", "app", "cli", "desktop", "web", "worker",
         "nako-native/native", "nako-native/desktop", "nako-native/platform", "nako-native/tls", "nako-native/linux-host", "nako-native/mac-host", "nako-native/android-host", "nako-native/android-view",
         "nako-native/ui/kit/*", "nako-native/ui/ui",
         "nako-native/window/*",

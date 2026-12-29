@@ -8,9 +8,7 @@ pub fn open_file(path: str, went: f32 -> ()) -> Book needs { std.sys.Fs, std.tas
     defer { let _ = try map.close() }
     let b = map.view_of()
     if b.len() > 3 && b[0] == 'P' && b[1] == 'K' {
-        let r = XlsxReader.open(b)?
-        while r.step(b)? { went(r.share()) }
-        return r.book()
+        return read_xlsx(b, went)?
     }
     let wide = read_csv_wide(b, went)
     if move wide is .Some(book) { return book }

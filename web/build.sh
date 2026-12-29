@@ -4,4 +4,5 @@ set -eu
 cd "$(dirname "$0")/.."
 out=${1:-build/web}
 nako-native/scripts/build-wasm.sh web "$out"
-cp web/index.html "$out/"
+"${BLOOD:-blood}" build worker --target wasm32-unknown-unknown --emit cdylib -o "$out/worker.wasm"
+cp web/index.html web/load.js web/worker.js "$out/"

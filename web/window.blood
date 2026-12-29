@@ -7,16 +7,19 @@ extern service Browser {
     /// The next piece of the file being saved, and then its name.
     fn piece(bytes: [u8]) = "sheets_piece";
     fn saved(name: [u8]) = "sheets_saved";
+    /// Answers a call that returns more than a number, as json.
+    fn tell(json: [u8]) = "sheets_tell";
 }
 
-/// A workbook is kept whole, since its list of parts is at the end.
-priv enum Load { None, New, Csv(sheets.core.CsvReader), Whole(Vec<u8>), Xlsx { raw: Vec<u8>, reader: sheets.core.XlsxReader } }
+/// `Csv` reads from the top, and `Parts` puts together what the helpers read.
+priv enum Load { None, New, Csv(sheets.core.CsvReader), Parts(sheets.core.Join) }
+priv struct Working { model: sheets.core.Model, refresh: sheets.core.Refresh, note: str }
 priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0 }
 
-priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None }
+priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None, working: Option<Working> = .None, files: Vec<sheets.core.Packed> = [] }
 
 priv const ROWS: u64 = 100_000
-priv const HANDED: f32 = 0.05
+priv const STEP: u64 = 512
 
 @export("native_open")
 pub fn open(w: f32, h: f32) -> u64 {
@@ -26,13 +29,13 @@ pub fn open(w: f32, h: f32) -> u64 {
     }
 }
 
-/// `now` is the time here as a date.
+/// `now` is the time here as a date, and `budget` how many milliseconds slow work can take.
 @export("native_turn")
-pub fn turn(id: u64, w: f32, h: f32, now: f64) -> u32 {
-    provide { nako.native.Window, Browser } { std.hot.with_box_mut<Page, u32>(id) { mut p => p.turn(w, h, now) } }
+pub fn turn(id: u64, w: f32, h: f32, now: f64, budget: f64) -> u32 {
+    provide { nako.native.Window, Browser } { std.hot.with_box_mut<Page, u32>(id) { mut p => p.turn(w, h, now, budget) } }
 }
 
-fn Page.turn(mut p: Page, w: f32, h: f32, now: f64) -> u32 needs { ui.WindowHost, Browser } {
+fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { ui.WindowHost, Browser } {
     if p.w != w || p.h != h { p.w = w; p.h = h; p.runner.invalidate_all() }
     if !p.state.is_busy { p.state.model.now = now }
     let going = p.runner.next(mut p.state,
@@ -47,7 +50,7 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64) -> u32 needs { ui.WindowHost
     }
     for job in move std.mem.replace(mut p.state.jobs, []) { p.todo.push(move job); p.rests = 3; changed = true }
     // Slow work waits until the window has said it is working.
-    if p.rests > 0 { p.rests -= 1 } else if p.work(now) { changed = true }
+    if p.rests > 0 { p.rests -= 1 } else if p.work(now) { changed = true; let end = ui.WindowHost.now_ns() + (budget * 1e6).to_u64(); while p.has_more() && ui.WindowHost.now_ns() < end { let _ = p.work(now) } }
     p.runner.set_idle_wait_ms(if p.state.is_busy { 1 } else { 30 })
     if changed { p.runner.invalidate_all() }
     1
@@ -59,6 +62,8 @@ fn Page.hear(mut p: Page, move news: sheets.app.News) needs { ui.WindowHost } {
     let _ = p.runner.send(mut p.state, ui.app.MAIN, .Focus) { mut s, move msg, mut c => s.on(msg, mut c) }
     p.runner.invalidate_all()
 }
+
+priv fn Page.has_more(p: Page) -> bool { p.working is .Some(_) || p.saving is .Some(_) }
 
 /// Does the next bit of slow work. False when there is none.
 fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
@@ -77,6 +82,13 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         p.hear(.Back { model: move model, note: "Saved $name" })
         return true
     }
+    if move std.mem.replace(mut p.working, .None) is .Some(own) {
+        let w = move own
+        if w.model.step(mut w.refresh, STEP) { p.state.share = w.refresh.share(); p.working = .Some(move w); return true }
+        let Working { model, note, .. } = move w
+        p.hear(.Back { model: move model, note })
+        return true
+    }
     p.todo.reverse()
     let next = (try p.todo.pop()).ok()
     p.todo.reverse()
@@ -85,7 +97,7 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         // The page starts a load once a file is picked. Until then nothing is going on.
         .Pick => { Browser.pick(); p.hear(.Nothing) },
         .Open(_) => p.hear(.Nothing),
-        .Edit { model, sheet, edit } => { let m = move model; m.now = now; let note = sheets.app.make(mut m, sheet, edit); p.hear(.Back { model: move m, note }) },
+        .Edit { model, sheet, edit } => { let m = move model; m.now = now; let (note, at) = sheets.app.change(mut m, sheet, edit); p.working = .Some(Working { model: move m, refresh: sheets.core.Refresh { places: [at] }, note }) },
         .Save { model, sheet, .. } => { p.saving = .Some(Saving { model: move model, sheet }) },
     }
     true
@@ -117,47 +129,93 @@ pub fn start(id: u64, name: [u8], size: f64) -> u32 {
 }
 priv fn blank() -> sheets.core.Model { sheets.core.Model { book: sheets.core.Book { sheets: [sheets.core.Sheet {}] } } }
 
+/// The next piece of a csv read from the top. Starting over drops what the helpers read.
 @export("sheets_feed")
 pub fn feed(id: u64, b: [u8]) {
     let _ = std.hot.with_box_mut<Page, u32>(id) { mut p =>
-        if p.load is .New { p.load = if b.len() > 3 && b[0] == 'P' && b[1] == 'K' { .Whole(Vec.with_capacity<u8>(p.size)) } else { .Csv(sheets.core.CsvReader {}) } }
-        p.load = match move std.mem.replace(mut p.load, .None) {
-            .Csv(reader) => { let r = move reader; r.feed(b, false); .Csv(move r) },
-            .Whole(raw) => { let r = move raw; r.append_copy(b.to_vec()); .Whole(move r) },
-            other => move other,
-        }
+        let r = if move std.mem.replace(mut p.load, .None) is .Csv(reader) { move reader } else { sheets.core.CsvReader {} }
+        r.feed(b, false)
+        p.load = .Csv(move r)
         p.fed += b.len()
-        // Handing over a workbook is quick next to unpacking it.
-        let share = (p.fed.to_f64() / std.num.max(p.size, 1).to_f64()).to_f32()
-        p.state.share = .Some(if p.load is .Whole(_) { share * HANDED } else { share })
-        p.runner.invalidate_all()
+        p.show((p.fed.to_f64() / std.num.max(p.size, 1).to_f64()).to_f32())
         1
     }
 }
 
-/// Goes on once the whole file is handed over. 0 when it is open, or can't be.
-@export("sheets_step")
-pub fn step(id: u64) -> u32 {
-    provide { nako.native.Window } { std.hot.with_box_mut<Page, u32>(id) { mut p => p.finish() } }
+priv fn Page.show(mut p: Page, share: f32) { p.state.share = .Some(share); p.runner.invalidate_all() }
+
+@derive(std.Json)
+priv struct Listed { path: str, local: u64, size: u64, full: u64, deflated: bool }
+@derive(std.Json)
+priv struct Outlined { shared: Option<u64>, sheets: Vec<u64>, dates: Vec<bool> }
+
+/// Reads a workbook's list of files from the end of it, starting at `start`, and tells the page. Returns where to read from instead when that is too late, -1 when done and -2 when it can't.
+@export("sheets_directory")
+pub fn directory(id: u64, b: [u8], start: f64) -> f64 {
+    provide { nako.native.Window, Browser } { std.hot.with_box_mut<Page, f64>(id) { mut p =>
+        match try sheets.core.directory(b, start.to_u64()) {
+            .Ok(.From(at)) => at.to_f64(),
+            .Ok(.Files(files)) => {
+                p.files = files.clone()
+                Browser.tell(std.bytes.of_str(std.json.encode([Listed { path: f.path.clone(), local: f.local, size: f.size, full: f.full, deflated: f.is_deflated } for f in files])))
+                -1.0
+            },
+            .Err(e) => { p.fail_load(e.why); -2.0 },
+        }
+    } }
 }
 
-fn Page.finish(mut p: Page) -> u32 needs { ui.WindowHost } {
-    let path = p.name.clone()
-    match move std.mem.replace(mut p.load, .None) {
-        .Csv(reader) => { let r = move reader; r.feed([], true); p.hear(.Opened { path, model: sheets.core.Model { book: r.book() } }) },
-        .Whole(raw) => {
-            let opened = try sheets.core.XlsxReader.open(raw)
-            if move opened is .Ok(reader) { p.load = .Xlsx { raw: move raw, reader: move reader }; return 1 }
-            p.hear(.Failed("Can't read this file"))
-        },
-        .Xlsx { raw, reader } => {
-            let r = move reader
-            let (more, why) = try { (r.step(raw)?, "") } catch { sheets.core.BadFile { why } => (false, why.clone()) }
-            if more { p.state.share = .Some(HANDED + (1.0 - HANDED) * r.share()); p.runner.invalidate_all(); p.load = .Xlsx { raw: move raw, reader: move r }; return 1 }
-            if why.is_empty() { p.hear(.Opened { path, model: sheets.core.Model { book: r.book() } }) } else { p.hear(.Failed(why)) }
-        },
+/// Takes the parts of a workbook that say what is where, and tells the page. 0 when it can't be read.
+@export("sheets_outline")
+pub fn outline(id: u64, list: [u8], links: [u8], styles: [u8]) -> u32 {
+    provide { nako.native.Window, Browser } { std.hot.with_box_mut<Page, u32>(id) { mut p =>
+        match try sheets.core.outline(p.files, list, links, styles) {
+            .Ok(o) => {
+                p.load = .Parts(sheets.core.Join.new([s.0.clone() for s in o.sheets]))
+                Browser.tell(std.bytes.of_str(std.json.encode(Outlined { shared: o.shared, sheets: [s.1 for s in o.sheets], dates: o.dates.clone() })))
+                1
+            },
+            .Err(e) => { p.fail_load(e.why); 0 },
+        }
+    } }
+}
+
+/// Adds a part a helper read, in order. A negative sheet is the shared texts. `share` is how much of its sheet it is and `done` how much of the file. 0 for a csv cut inside a cell, which has to be read from the top, and 2 when it can't be read.
+@export("sheets_add")
+pub fn add(id: u64, sheet: i32, b: [u8], share: f64, done: f64) -> u32 {
+    provide { nako.native.Window } { std.hot.with_box_mut<Page, u32>(id) { mut p =>
+        let part = sheets.core.unpack(b)
+        if !part.is_whole { return 0 }
+        let join = if move std.mem.replace(mut p.load, .None) is .Parts(own) { move own } else { sheets.core.Join.new(["Sheet1"]) }
+        if sheet < 0 { join.add_shared(part) } else {
+            let why = try { join.add(sheet.to_u64(), part, share)?; "" } catch { sheets.core.BadFile { why } => why.clone() }
+            if !why.is_empty() { p.fail_load(why); return 2 }
+        }
+        p.load = .Parts(move join)
+        p.show(done.to_f32())
+        1
+    } }
+}
+
+@export("sheets_fail")
+pub fn fail_file(id: u64, why: [u8]) {
+    provide { nako.native.Window } { let _ = std.hot.with_box_mut<Page, u32>(id) { mut p => p.fail_load(std.text.from_utf8_lossy(why)); 1 } }
+}
+fn Page.fail_load(mut p: Page, why: str) needs { ui.WindowHost } { p.load = .None; p.files = []; p.hear(.Failed(why.clone())) }
+
+/// The whole file is handed over.
+@export("sheets_done")
+pub fn done(id: u64) {
+    provide { nako.native.Window } { let _ = std.hot.with_box_mut<Page, u32>(id) { mut p => p.finish(); 1 } }
+}
+
+fn Page.finish(mut p: Page) needs { ui.WindowHost } {
+    let model = match move std.mem.replace(mut p.load, .None) {
+        .Csv(reader) => { let r = move reader; r.feed([], true); sheets.core.Model { book: r.book() } },
+        .Parts(own) => { let j = move own; sheets.core.Model { book: j.done() } },
         // An empty file is an empty sheet.
-        _ => p.hear(.Opened { path, model: blank() }),
+        _ => blank(),
     }
-    0
+    p.files = []
+    p.hear(.Opened { path: p.name.clone(), model: move model })
 }
