@@ -1,6 +1,6 @@
 namespace sheets.core
 
-priv fn names(text: str) -> str { std.text.join([h.name.clone() for h in hints(text, text.len(), ["Summary", "My Income Accounts", "Bob's Q1"], 0)], "|") }
+priv fn names(text: str) -> str { std.text.join([h.name.clone() for h in hints(text, text.len(), ["Summary", "My Income Accounts", "Bob's Q1"])], "|") }
 
 test "every suggested function exists" {
     for (name, _) in FUNCTIONS {
@@ -19,8 +19,8 @@ test "names being typed find functions and sheets, and nothing else does" {
 }
 
 test "a sheet replaces all of its name that was typed, with quotes when it needs them" {
-    let h = hints("=2*my inc", 9, ["One", "My Income Accounts"], 0)
+    let h = hints("=2*my inc", 9, ["One", "My Income Accounts"])
     assert h[0].from == 3 && h[0].text == "'My Income Accounts'!"
-    assert hints("='bo", 4, ["One", "Bob's Q1"], 0)[0].from == 1
+    assert hints("='bo", 4, ["One", "Bob's Q1"])[0].from == 1
     assert sheet_prefix("Bob's Q1") == "'Bob''s Q1'!" && sheet_prefix("Data") == "Data!" && sheet_prefix("Q1") == "'Q1'!"
 }

@@ -32,7 +32,10 @@ pub enum Msg {
     Focus
 }
 
-pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last: u64, left: u64, right: u64 }, Clear(sheets.core.Place), Paste { row: u64, column: u64, rows: Vec<Vec<str>> } }
+pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last: u64, left: u64, right: u64 }, Clear(sheets.core.Place), Paste { at: sheets.core.Place, rows: Vec<Vec<str>>, from: Option<Slot> } }
+
+/// What was last copied here: the text other apps get, and the cells with their formulas, the first of them at `from`.
+pub struct Clip { pub text: str, pub rows: Vec<Vec<str>>, pub from: Slot }
 
 /// The book goes along with slow work and comes back when it is done.
 pub enum Job { Pick, Open(str), Edit { model: sheets.core.Model, sheet: u64, edit: Edit }, Save { model: sheets.core.Model, sheet: u64, path: str } }
@@ -47,9 +50,9 @@ pub enum Hold { None, Cells, Bar, Pointing }
 @derive(Copy, Eq)
 pub enum Reach { Cells, Columns, Rows }
 
-/// Cells put in a formula by pointing at them. `at` to `end` is their text, and `from` where pointing began.
+/// Cells put in a formula by pointing at them. `at` to `end` is their text, and `from` where pointing began. `is_named` keeps the sheet's name on cells of the sheet the formula is on.
 @derive(Copy)
-pub struct Pointed { pub at: u64, pub end: u64, pub from: Slot, pub sheet: u64, pub reach: Reach }
+pub struct Pointed { pub at: u64, pub end: u64, pub from: Slot, pub sheet: u64, pub reach: Reach, pub is_named: bool = false }
 
 pub struct State {
     pub model: sheets.core.Model = sheets.core.Model { book: sheets.core.Book { sheets: [sheets.core.Sheet {}] } }
@@ -91,6 +94,7 @@ pub struct State {
     pub share: Option<f32> = .None
     pub jobs: Vec<Job> = []
     pub copies: Option<str> = .None
+    pub clip: Option<Clip> = .None
     pub wants_paste: bool = false
     pub slide: f32 = 0.0
     pub text: ui.TextSizes = ui.TextSizes {}
@@ -167,7 +171,7 @@ priv fn State.put(mut s: State, from: u64, to: u64, text: str) {
 
 pub fn State.hints(s: State) -> Vec<sheets.core.Hint> {
     if !s.is_hinting || !(s.draft is .Some(_)) || !s.field.selection.empty() { return [] }
-    sheets.core.hints(s.field.value, s.field.selection.caret, [one.name.clone() for one in s.model.book.sheets], s.home)
+    sheets.core.hints(s.field.value, s.field.selection.caret, [one.name.clone() for one in s.model.book.sheets])
 }
 
 /// Puts a suggestion in. A sheet also shows, so its cells can be pointed at.
@@ -210,6 +214,16 @@ pub fn make(mut m: sheets.core.Model, sheet: u64, edit: Edit, went: f32 -> ()) -
     note
 }
 
+/// What goes `i` down and `j` across from where a block is pasted. A formula's cells move as far as it did.
+priv fn pasted(rows: Vec<Vec<str>>, wide: u64, from: Option<Slot>, to: sheets.core.Place, i: u64, j: u64) -> str {
+    let (r, c) = (i % rows.len(), j % wide)
+    if c >= rows[r].len() { return "" }
+    let text = rows[r][c].clone()
+    let .Some(own) = from else { return text }
+    if !text.starts_with("=") { return text }
+    sheets.core.moved(text, (to.top + i).to_i64() - (own.row + r).to_i64(), (to.left + j).to_i64() - (own.column + c).to_i64())
+}
+
 /// Does an edit without what follows from it. Returns what went wrong and the cells it changed.
 pub fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> (str, sheets.core.Place) {
     let (note, at) = ("", sheets.core.Place { sheet, top: 0, left: 0, bottom: 0, right: 0 })
@@ -223,13 +237,36 @@ pub fn change(mut m: sheets.core.Model, sheet: u64, edit: Edit) -> (str, sheets.
             at = sheets.core.Place { sheet, top: row, left, bottom: last, right }
         },
         .Clear(place) => { m.clear(place); at = place },
-        .Paste { row, column, rows } => {
-            let wide: u64 = 1
-            for i in 0..rows.len() { for j in 0..rows[i].len() {
-                wide = std.num.max(wide, j + 1)
-                let _ = try { m.set(sheet, row + i, column + j, rows[i][j])? } catch { sheets.core.BadFormula { why, .. } => { note = why } }
-            } }
-            at = sheets.core.Place { sheet, top: row, left: column, bottom: row + std.num.max(rows.len(), 1) - 1, right: column + wide - 1 }
+        .Paste { at: to, rows, from } => {
+            let wide: u64 = 0
+            for row in rows { wide = std.num.max(wide, row.len()) }
+            let tall = rows.len()
+            if tall == 0 || wide == 0 { return (note, at) }
+            // It repeats over a selection that is a whole number of blocks each way.
+            let (down, across) = (to.bottom - to.top + 1, to.right - to.left + 1)
+            if down % tall != 0 || across % wide != 0 { down = tall; across = wide }
+            if tall > 1 && down > tall && down * across > 1_000_000 { return ("That's too much to paste at once", at) }
+            for j in 0..across {
+                let i: u64 = 0
+                while i < down {
+                    let text = pasted(rows, wide, from, to, i, j)
+                    // Rows that go on the same way are filled in one go.
+                    let last = i
+                    if tall == 1 { last = down - 1 } else if text.starts_with("=") {
+                        let above = text.clone()
+                        while last + 1 < down {
+                            let next = pasted(rows, wide, from, to, last + 1, j)
+                            if next != sheets.core.moved(above, 1, 0) { break }
+                            above = move next
+                            last += 1
+                        }
+                    }
+                    let why = try { m.set(sheet, to.top + i, to.left + j, text)?; "" } catch { sheets.core.BadFormula { why, .. } => why.clone() }
+                    if why.is_empty() { m.fill(sheet, to.top + i, to.left + j, to.top + last) } else { note = why }
+                    i = last + 1
+                }
+            }
+            at = sheets.core.Place { sheet, top: to.top, left: to.left, bottom: to.top + down - 1, right: to.left + across - 1 }
         },
     }
     (note, at)
@@ -363,7 +400,7 @@ priv fn State.point(mut s: State, to: Slot) {
         .Columns => "${sheets.core.column_name(first.column)}:${sheets.core.column_name(last.column)}",
         .Rows => "${first.row + 1}:${last.row + 1}",
     }
-    let text = if p.sheet == s.home { cells } else { "${sheets.core.sheet_prefix(s.model.book.sheets[p.sheet].name)}$cells" }
+    let text = if p.sheet == s.home && !p.is_named { cells } else { "${sheets.core.sheet_prefix(s.model.book.sheets[p.sheet].name)}$cells" }
     s.put(p.at, p.end, text)
     s.pointed = .Some(Pointed { end: p.at + text.len(), ..p })
 }
@@ -377,7 +414,7 @@ priv fn State.pointed_at(s: State, text: str, end: u64) -> Option<Pointed> {
         if !a.sheet.is_empty() { sheet = s.model.book.sheets.find_index({ x => sheets.core.upper(x.name) == sheets.core.upper(a.sheet) }) ?? return .None }
         if sheet != s.sheet { return .None }
         let reach: Reach = if a.bottom == sheets.core.OPEN_END { .Columns } else if a.right == sheets.core.OPEN_END { .Rows } else { .Cells }
-        return .Some(Pointed { at: one.from, end, from: Slot { row: a.top, column: a.left }, sheet, reach })
+        return .Some(Pointed { at: one.from, end, from: Slot { row: a.top, column: a.left }, sheet, reach, is_named: !a.sheet.is_empty() })
     }
     .None
 }
@@ -397,10 +434,10 @@ priv fn State.start_pointing(mut s: State, at: Point, extends: bool) -> bool {
         if p.reach == reach && p.sheet == s.sheet { s.pointed = .Some(Pointed { end: hi, ..p }); s.hold = .Pointing; s.point(to); return true }
         if is_open { return false }
     }
-    let (from, end) = (lo, hi)
+    let (from, end, is_named) = (lo, hi, false)
     // Pointing somewhere else changes what was just pointed at.
-    if s.pointed is .Some(p) { from = p.at; end = p.end } else if before.ends_with("!") { from = sheet_start(before) } else if !takes_cell(before) { return false }
-    s.pointed = .Some(Pointed { at: from, end, from: to, sheet: s.sheet, reach })
+    if s.pointed is .Some(p) { from = p.at; end = p.end; is_named = p.is_named } else if before.ends_with("!") { from = sheet_start(before); is_named = true } else if !takes_cell(before) { return false }
+    s.pointed = .Some(Pointed { at: from, end, from: to, sheet: s.sheet, reach, is_named })
     s.hold = .Pointing
     s.point(to)
     true
@@ -450,8 +487,11 @@ priv fn State.jump(s: State, from: Slot, down: i64, across: i64) -> Slot {
 }
 
 priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmds: ui.Cmds<Msg>) {
+    let was_typing = s.draft is .Some(_)
     if !s.apply() { cmds.focus(s.edit_id()); return }
     let quick = mods.ctrl || mods.cmd
+    // Enter opens a cell, and leaves one being typed in.
+    if key is .Enter && !was_typing && !mods.shift && !quick { let text = s.model.text(s.sheet, s.active.row, s.active.column); s.begin(move text, mut cmds); return }
     let page = std.num.max(((at.h - HEAD_H) / ROW_H).to_i64() - 1, 1)
     let (down, across): (i64, i64) = match key { .Up => (-1, 0), .Down | .Enter => (1, 0), .Left => (0, -1), .Right | .Tab => (0, 1), .PageUp => (-page, 0), .PageDown => (page, 0), _ => (0, 0) }
     if down != 0 || across != 0 {
@@ -480,7 +520,7 @@ priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmd
 priv fn State.take_copy(mut s: State) {
     let b = s.block()
     if (b.bottom - b.top + 1) * (b.right - b.left + 1) > 1_000_000 { s.note = "That's too much to copy. Save it instead."; return }
-    let rows: Vec<str> = []
+    let (rows, kept): (Vec<str>, Vec<Vec<str>>) = ([], [])
     for i in b.top..=b.bottom {
         let own: Vec<str> = []
         for j in b.left..=b.right {
@@ -488,13 +528,20 @@ priv fn State.take_copy(mut s: State) {
             own.push(if text.contains("\t") || text.contains("\n") || text.contains("\"") { "\"${text.replace("\"", "\"\"")}\"" } else { text })
         }
         rows.push(std.text.join(own, "\t"))
+        kept.push([s.model.text(s.sheet, i, j) for j in b.left..=b.right])
     }
-    s.copies = .Some(std.text.join(rows, "\n"))
+    let text = std.text.join(rows, "\n")
+    s.clip = .Some(Clip { text: text.clone(), rows: kept, from: Slot { row: b.top, column: b.left } })
+    s.copies = .Some(text)
 }
 
 pub fn State.paste(mut s: State, text: str) {
     let b = s.block()
-    s.edit(.Paste { row: b.top, column: b.left, rows: nako.ui.from_clipboard(text) })
+    // What was copied here still has its formulas, unless something else was copied since.
+    if s.clip is .Some(own) {
+        if own.text == text.replace("\r\n", "\n") { let (rows, from) = (own.rows.clone(), own.from); s.edit(.Paste { at: b, rows, from: .Some(from) }); s.settle(); return }
+    }
+    s.edit(.Paste { at: b, rows: nako.ui.from_clipboard(text), from: .None })
     s.settle()
 }
 

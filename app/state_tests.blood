@@ -86,3 +86,70 @@ test "suggestions go in with Tab or Enter, and a sheet can be pointed at right a
     s.tell(.Enter)
     assert s.field.value == "=SUMIFS("
 }
+
+priv fn State.press_key(mut s: State, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { s.tell(.Key { key, mods, at: Point { x: 0.0, y: 0.0, w: 1200.0, h: 700.0 } }) }
+priv fn State.copy_paste(mut s: State, to: (f32, f32), end: (f32, f32)) {
+    s.press_key(.Char { ch: 'c' }, ui.Mods { cmd: true })
+    let text: str = if s.copies is .Some(own) { own.clone() } else { "" }
+    s.click(to.0, to.1)
+    s.click(end.0, end.1, true)
+    s.paste(text)
+    s.widths = []
+}
+priv fn State.see(s: State, row: u64, column: u64) -> str { s.model.book.shown(s.model.book.sheets[s.sheet].cell(row, column)) }
+
+test "Enter opens the cell, then keeps it and goes down" {
+    let s = state()
+    s.click(1.0, 0.0)
+    s.press_key(.Enter)
+    assert s.draft == Option<str>.Some("2") && s.active == Slot { row: 0, column: 1 }
+    s.key_in("5")
+    s.tell(.Enter)
+    assert s.see(0, 1) == "25" && s.active == Slot { row: 1, column: 1 } && s.draft is .None
+    // Typed so fast that the cells still have the keyboard.
+    s.tell(.Type("8"))
+    s.press_key(.Enter)
+    assert s.see(1, 1) == "8" && s.active == Slot { row: 2, column: 1 } && s.draft is .None
+}
+
+test "one copied cell fills the whole selection, and a block repeats when it fits" {
+    let s = state()
+    s.click(0.0, 0.0)
+    s.copy_paste((4.0, 0.0), (5.0, 2.0))
+    for r in 0..3u64 { assert s.see(r, 4) == "1" && s.see(r, 5) == "1" }
+    s.click(0.0, 0.0)
+    s.click(0.0, 1.0, true)
+    s.copy_paste((6.0, 0.0), (6.0, 3.0))
+    assert s.see(0, 6) == "1" && s.see(1, 6) == "4" && s.see(2, 6) == "1" && s.see(3, 6) == "4"
+    s.copy_paste((7.0, 0.0), (7.0, 0.0))
+    assert s.see(3, 7) == "4"
+}
+
+test "a pasted formula reads cells moved as far as it was, and text from elsewhere stays as it is" {
+    let s = state()
+    s.click(3.0, 0.0)
+    s.tell(.Type("=A1+B$$1"))
+    s.tell(.Enter)
+    s.click(3.0, 0.0)
+    s.copy_paste((3.0, 1.0), (3.0, 2.0))
+    assert s.model.text(0, 2, 3) == "=A3+B$$1" && s.see(1, 3) == "6" && s.see(2, 3) == "9"
+    s.click(3.0, 0.0)
+    s.click(3.0, 2.0, true)
+    s.copy_paste((4.0, 0.0), (4.0, 0.0))
+    assert s.model.text(0, 2, 4) == "=B3+C$$1" && s.see(2, 4) == "11"
+    s.click(5.0, 0.0)
+    s.paste("3")
+    assert s.model.text(0, 0, 5) == "3"
+}
+
+test "the sheet a formula is on can be named" {
+    let s = state()
+    s.click(4.0, 0.0)
+    s.tell(.Type("=SUM('On"))
+    s.tell(.Next)
+    assert s.field.value == "=SUM('One'!" && s.sheet == 0
+    s.click(0.0, 0.0)
+    s.click(0.0, 2.0, true)
+    s.tell(.Enter)
+    assert s.model.text(0, 0, 4) == "=SUM('One'!A1:A3)" && s.see(0, 4) == "12"
+}

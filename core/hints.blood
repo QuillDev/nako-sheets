@@ -112,8 +112,8 @@ pub fn sheet_prefix(name: str) -> str {
 /// Whether a word is a whole cell, such as `Q1`, and so already means something.
 pub fn is_cell(word: str) -> bool { if corner(word) is .Some(c) { c.row is .Some(_) && c.column is .Some(_) } else { false } }
 
-/// Functions and sheets for the name being typed at `caret`. Ones that start with it go before ones that only contain it. `home` is the sheet the formula is on.
-pub fn hints(text: str, caret: u64, sheets: Vec<str>, home: u64) -> Vec<Hint> {
+/// Functions and sheets for the name being typed at `caret`. Ones that start with it go before ones that only contain it.
+pub fn hints(text: str, caret: u64, sheets: Vec<str>) -> Vec<Hint> {
     if !text.starts_with("=") || caret > text.len() || caret < 2 { return [] }
     if caret < text.len() && is_word(text.byte(caret)) { return [] }
     // Where the piece being typed starts, and the quote it is in.
@@ -139,7 +139,6 @@ pub fn hints(text: str, caret: u64, sheets: Vec<str>, home: u64) -> Vec<Hint> {
         }
     }
     for i in 0..sheets.len() {
-        if i == home { continue }
         let name = upper(sheets[i])
         // Names have spaces, so as many words back as still fit it are part of it.
         let from = start
