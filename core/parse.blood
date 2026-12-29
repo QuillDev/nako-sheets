@@ -1,0 +1,273 @@
+/// Reads an Excel formula into steps in the order they are worked out.
+namespace sheets.core
+
+/// `fixed` has a bit for each side with a dollar: 1 top, 2 left, 4 bottom, 8 right. `sheet` is empty for the sheet the formula is on. A whole column has no last row, and a whole row no last column.
+@derive(Eq)
+pub struct Area { pub sheet: str = "", pub top: u64, pub left: u64, pub bottom: u64, pub right: u64, pub fixed: u8 = 0 }
+
+pub const OPEN_END: u64 = 4_294_967_295
+
+pub enum Node {
+    Number(f64)
+    Text(str)
+    Bool(bool)
+    Fault(str)
+    Range(Area)
+    Missing
+    Negate
+    Percent
+    Binary(Op)
+    Call { name: str, count: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op { Add, Subtract, Multiply, Divide, Power, Join, Equal, Differs, Less, LessEqual, More, MoreEqual }
+
+pub struct BadFormula { pub at: u64, pub why: str }
+
+/// `marks` is where each cell name is written.
+struct Reader { text: str, at: u64 = 0, out: Vec<Node> = [], marks: Vec<(u64, u64)> = [] }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' || c == '.' || c == '$' || c >= 128 }
+
+pub fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out.to_str() ?? s.clone()
+}
+
+/// 0 is A.
+pub fn column_name(column: u64) -> str {
+    let letters: Vec<u8> = []
+    let n = column + 1
+    while n > 0 { letters.push(((n - 1) % 26).to_u8() + 65); n = (n - 1) / 26 }
+    letters.reverse()
+    std.text.from_utf8_lossy(letters)
+}
+
+struct Corner { row: Option<u64>, column: Option<u64>, row_fixed: bool = false, column_fixed: bool = false }
+
+/// Reads `A1`, `$A$1`, `A` or `1`.
+priv fn corner(word: str) -> Option<Corner> {
+    let (i, n) = (0u64, word.len())
+    let (first, second) = (false, false)
+    if i < n && word.byte(i) == '$' { first = true; i += 1 }
+    let (column, letters) = (0u64, 0u64)
+    while i < n && is_letter(word.byte(i)) {
+        column = column * 26 + ((word.byte(i) | 32) - 'a').to_u64() + 1
+        letters += 1
+        i += 1
+        if letters > 3 { return .None }
+    }
+    if letters > 0 && i < n && word.byte(i) == '$' { second = true; i += 1 }
+    let (row, digits) = (0u64, 0u64)
+    while i < n && is_digit(word.byte(i)) {
+        row = row * 10 + (word.byte(i) - '0').to_u64()
+        digits += 1
+        i += 1
+        if digits > 9 { return .None }
+    }
+    if i < n || letters + digits == 0 || (digits > 0 && row == 0) { return .None }
+    .Some(Corner { row: if digits > 0 { .Some(row - 1) } else { .None }, column: if letters > 0 { .Some(column - 1) } else { .None }, row_fixed: if letters > 0 { second } else { first }, column_fixed: letters > 0 && first })
+}
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+priv fn Reader.skip(mut r: Reader) { while r.peek() == ' ' || r.peek() == '\n' || r.peek() == '\r' || r.peek() == '\t' { r.at += 1 } }
+priv fn Reader.bad(r: Reader, why: str) -> BadFormula { BadFormula { at: r.at, why: why.clone() } }
+
+/// The operator here, how tightly it holds, and how long it is.
+priv fn Reader.op(r: Reader) -> Option<(Op, u8, u64)> {
+    let next: u8 = if r.at + 1 < r.text.len() { r.text.byte(r.at + 1) } else { 0 }
+    match r.peek() {
+        '=' => .Some((Op.Equal, 1, 1)),
+        '<' => if next == '>' { .Some((Op.Differs, 1, 2)) } else if next == '=' { .Some((Op.LessEqual, 1, 2)) } else { .Some((Op.Less, 1, 1)) },
+        '>' => if next == '=' { .Some((Op.MoreEqual, 1, 2)) } else { .Some((Op.More, 1, 1)) },
+        '&' => .Some((Op.Join, 2, 1)),
+        '+' => .Some((Op.Add, 3, 1)),
+        '-' => .Some((Op.Subtract, 3, 1)),
+        '*' => .Some((Op.Multiply, 4, 1)),
+        '/' => .Some((Op.Divide, 4, 1)),
+        '^' => .Some((Op.Power, 5, 1)),
+        _ => .None,
+    }
+}
+
+/// Excel works left to right at one level, even for powers.
+priv fn Reader.expression(mut r: Reader, least: u8, depth: u64) fails { BadFormula } {
+    if depth > 200 { fail r.bad("Too many brackets") }
+    r.unary(depth)?
+    while true {
+        r.skip()
+        let .Some((op, level, size)) = r.op() else { return }
+        if level < least { return }
+        r.at += size
+        r.expression(level + 1, depth + 1)?
+        r.out.push(.Binary(op))
+    }
+}
+
+/// A minus holds tighter than a power, so -2^2 is 4 as in Excel.
+priv fn Reader.unary(mut r: Reader, depth: u64) fails { BadFormula } {
+    r.skip()
+    let negative = false
+    while r.peek() == '-' || r.peek() == '+' { if r.peek() == '-' { negative = !negative }; r.at += 1; r.skip() }
+    r.primary(depth)?
+    if negative { r.out.push(.Negate) }
+    r.skip()
+    while r.peek() == '%' { r.at += 1; r.out.push(.Percent); r.skip() }
+}
+
+/// Text between quotes, where a doubled quote is one.
+priv fn Reader.quoted(mut r: Reader, mark: u8) -> str fails { BadFormula } {
+    let out = std.bytes.Bytes.new()
+    r.at += 1
+    while r.at < r.text.len() {
+        let c = r.peek()
+        r.at += 1
+        if c != mark { out.push_byte(c); continue }
+        if r.peek() != mark { return out.to_str() ?? "" }
+        out.push_byte(mark)
+        r.at += 1
+    }
+    fail r.bad("A quote isn't closed")
+}
+
+priv fn Reader.word(mut r: Reader) -> str {
+    let from = r.at
+    while is_word(r.peek()) { r.at += 1 }
+    r.text[from..r.at].clone()
+}
+
+priv fn Reader.primary(mut r: Reader, depth: u64) fails { BadFormula } {
+    let c = r.peek()
+    if c == '(' {
+        r.at += 1
+        r.expression(0, depth + 1)?
+        r.skip()
+        if r.peek() != ')' { fail r.bad("Missing )") }
+        r.at += 1
+        return
+    }
+    if c == '"' { let text = r.quoted('"')?; r.out.push(.Text(text)); return }
+    if c == '#' {
+        for name in ["#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!", "#REF!", "#VALUE!"] {
+            if upper(r.text[r.at..].clone()).starts_with(name) { r.at += name.len(); r.out.push(.Fault(name.clone())); return }
+        }
+        fail r.bad("Unknown error value")
+    }
+    if c == '\'' {
+        let sheet = r.quoted('\'')?
+        if r.peek() != '!' { fail r.bad("Missing ! after a sheet name") }
+        r.at += 1
+        let word = r.word()
+        r.range(sheet, word)?
+        return
+    }
+    if is_digit(c) || c == '.' {
+        let from = r.at
+        while is_digit(r.peek()) { r.at += 1 }
+        // 1:3 is whole rows.
+        if r.peek() == ':' { let word = r.text[from..r.at].clone(); r.range("", word)?; return }
+        if r.peek() == '.' { r.at += 1; while is_digit(r.peek()) { r.at += 1 } }
+        if r.peek() == 'e' || r.peek() == 'E' {
+            r.at += 1
+            if r.peek() == '-' || r.peek() == '+' { r.at += 1 }
+            while is_digit(r.peek()) { r.at += 1 }
+        }
+        let number = std.num.parse_f64(r.text[from..r.at].clone()) ?? fail r.bad("Not a number")
+        r.out.push(.Number(number))
+        return
+    }
+    if !is_word(c) { fail r.bad(if c == 0 { "The formula ends early" } else { "Unexpected character" }) }
+    let word = r.word()
+    if r.peek() == '!' { r.at += 1; let first = r.word(); r.range(word, first)?; return }
+    if r.peek() == '(' { r.call(upper(word), depth)?; return }
+    if upper(word) == "TRUE" { r.out.push(.Bool(true)); return }
+    if upper(word) == "FALSE" { r.out.push(.Bool(false)); return }
+    r.range("", word)?
+}
+
+priv fn Reader.call(mut r: Reader, name: str, depth: u64) fails { BadFormula } {
+    r.at += 1
+    let count: u64 = 0
+    r.skip()
+    if r.peek() == ')' { r.at += 1; r.out.push(.Call { name: name.clone(), count }); return }
+    while true {
+        r.skip()
+        if r.peek() == ',' || r.peek() == ')' { r.out.push(.Missing) } else { r.expression(0, depth + 1)? }
+        count += 1
+        r.skip()
+        let c = r.peek()
+        r.at += 1
+        if c == ')' { break }
+        if c != ',' { r.at -= 1; fail r.bad("Missing )") }
+    }
+    // Newer functions are saved with a prefix.
+    r.out.push(.Call { name: name.replace("_XLFN.", "").replace("_XLWS.", ""), count })
+}
+
+priv fn Reader.range(mut r: Reader, sheet: str, word: str) fails { BadFormula } {
+    let .Some(one) = corner(word) else { fail r.bad("Unknown name $word") }
+    r.marks.push((r.at - word.len(), r.at))
+    let two = Corner { row: one.row, column: one.column, row_fixed: one.row_fixed, column_fixed: one.column_fixed }
+    if r.peek() == ':' {
+        r.at += 1
+        let end = r.word()
+        let .Some(other) = corner(end) else { fail r.bad("Unknown cell $end") }
+        r.marks.push((r.at - end.len(), r.at))
+        two = move other
+        if one.row.is_some() != two.row.is_some() || one.column.is_some() != two.column.is_some() { fail r.bad("The two ends of a range don't match") }
+    } else if one.row is .None || one.column is .None { fail r.bad("Unknown name $word") }
+    let (a, b) = (one.row ?? 0, two.row ?? OPEN_END)
+    let (c, d) = (one.column ?? 0, two.column ?? OPEN_END)
+    let (up, down) = if a <= b { (one.row_fixed, two.row_fixed) } else { (two.row_fixed, one.row_fixed) }
+    let (near, far) = if c <= d { (one.column_fixed, two.column_fixed) } else { (two.column_fixed, one.column_fixed) }
+    let fixed: u8 = (if up { 1 } else { 0 }) + (if near { 2 } else { 0 }) + (if down { 4 } else { 0 }) + (if far { 8 } else { 0 })
+    r.out.push(.Range(Area { sheet: sheet.clone(), top: std.num.min(a, b), bottom: std.num.max(a, b), left: std.num.min(c, d), right: std.num.max(c, d), fixed }))
+}
+
+/// Takes a formula with or without its equals sign.
+pub fn parse(text: str) -> Vec<Node> fails { BadFormula } {
+    let r = read(text)?
+    std.mem.take(mut r.out)
+}
+
+priv fn read(text: str) -> Reader fails { BadFormula } {
+    let r = Reader { text: text.clone() }
+    r.skip()
+    if r.peek() == '=' { r.at += 1 }
+    r.expression(0, 0)?
+    r.skip()
+    if r.at < r.text.len() { fail r.bad("Unexpected character") }
+    r
+}
+
+priv fn moved_word(word: str, down: i64, across: i64) -> str {
+    let .Some(c) = corner(word) else { return word.clone() }
+    let out: str = ""
+    if c.column is .Some(column) {
+        let to = column.to_i64() + (if c.column_fixed { 0 } else { across })
+        if to < 0 { return "#REF!" }
+        if c.column_fixed { out.push("$") }
+        out.push(column_name(to.to_u64()))
+    }
+    if c.row is .Some(row) {
+        let to = row.to_i64() + (if c.row_fixed { 0 } else { down })
+        if to < 0 { return "#REF!" }
+        if c.row_fixed { out.push("$") }
+        out.push_i64(to + 1)
+    }
+    out
+}
+
+/// A formula as it reads after being filled. Parts with a dollar stay.
+pub fn moved(text: str, down: i64, across: i64) -> str {
+    if down == 0 && across == 0 { return text.clone() }
+    let .Ok(r) = try read(text) else { return text.clone() }
+    let (out, at) = ("", 0u64)
+    for (from, to) in r.marks { out.push(text[at..from]); out.push(moved_word(text[from..to].clone(), down, across)); at = to }
+    out.push(text[at..])
+    out
+}

@@ -1,0 +1,211 @@
+/// Unpacks deflate a piece at a time, so a sheet never has to fit in memory unpacked.
+namespace sheets.core
+
+pub struct BadFile { pub why: str }
+
+priv const WINDOW: u64 = 32768
+
+@derive(std.Default)
+struct Codes { table: Vec<u16> = [], bits: u64 = 0 }
+
+@derive(Copy, Eq)
+enum Part { Header, Stored, Coded, Done }
+
+/// `out` holds what is unpacked and not dropped yet, with at least the last 32 KB kept for repeats.
+pub struct Inflate { pub out: Vec<u8> = [], at: u64 = 0, held: u64 = 0, count: u64 = 0, block: Part = .Header, is_last: bool = false, stored: u64 = 0, letters: Codes = Codes {}, distances: Codes = Codes {} }
+
+priv const LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const STEPS: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const STEP_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Each entry is a symbol with its length in the low four bits. Zero is no code.
+priv fn codes(sizes: [u8]) -> Codes fails { BadFile } {
+    let counts = [0u64; 16]
+    let bits: u64 = 1
+    for s in sizes { counts[s.to_u64()] += 1; bits = std.num.max(bits, s.to_u64()) }
+    counts[0] = 0
+    let next = [0u64; 16]
+    let code: u64 = 0
+    for i in 1..16u64 { code = (code + counts[i - 1]) << 1; next[i] = code; if code + counts[i] > (1u64 << i) { fail BadFile { why: "The file is damaged" } } }
+    let table: Vec<u16> = Vec.filled(1u64 << bits, 0)
+    for symbol in 0..sizes.len() {
+        let size = sizes[symbol].to_u64()
+        if size == 0 { continue }
+        let (own, flipped) = (next[size], 0u64)
+        next[size] += 1
+        for _ in 0..size { flipped = (flipped << 1) | (own & 1); own = own >> 1 }
+        while flipped < table.len() { table[flipped] = ((symbol << 4) | size).to_u16(); flipped += 1u64 << size }
+    }
+    Codes { table, bits }
+}
+
+@inline
+priv fn Inflate.fill(mut z: Inflate, input: [u8]) {
+    while z.count <= 48 && z.at < input.len() { z.held = z.held | (input[z.at].to_u64() << z.count); z.at += 1; z.count += 8 }
+}
+@inline
+priv fn Inflate.take(mut z: Inflate, n: u64) -> u64 fails { BadFile } {
+    if n > z.count { fail BadFile { why: "The file ends early" } }
+    let own = z.held & ((1u64 << n) - 1)
+    z.held = z.held >> n
+    z.count -= n
+    own
+}
+@inline
+priv fn Inflate.symbol(mut z: Inflate, table: [u16], bits: u64) -> u64 fails { BadFile } {
+    let own = table[z.held & ((1u64 << bits) - 1)].to_u64()
+    if own == 0 { fail BadFile { why: "The file is damaged" } }
+    let _ = z.take(own & 15)?
+    own >> 4
+}
+
+priv fn Inflate.header(mut z: Inflate, input: [u8]) fails { BadFile } {
+    z.fill(input)
+    z.is_last = z.take(1)? == 1
+    match z.take(2)? {
+        0 => {
+            let odd = z.count % 8
+            let _ = z.take(odd)?
+            z.fill(input)
+            z.stored = z.take(16)?
+            if z.take(16)? != z.stored ^ 65535 { fail BadFile { why: "The file is damaged" } }
+            z.block = .Stored
+        },
+        1 => {
+            let sizes: Vec<u8> = []
+            for i in 0..288u64 { sizes.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+            z.letters = codes(sizes)?
+            z.distances = codes([5u8; 30])?
+            z.block = .Coded
+        },
+        2 => {
+            let (letters, distances, count) = (z.take(5)? + 257, z.take(5)? + 1, z.take(4)? + 4)
+            let first = [0u8; 19]
+            for i in 0..count { z.fill(input); first[ORDER[i].to_u64()] = z.take(3)?.to_u8() }
+            let lengths = codes(first)?
+            let sizes: Vec<u8> = []
+            while sizes.len() < letters + distances {
+                z.fill(input)
+                let own = z.symbol(lengths.table, lengths.bits)?
+                if own < 16 { sizes.push(own.to_u8()); continue }
+                if own == 16 && sizes.is_empty() { fail BadFile { why: "The file is damaged" } }
+                let size: u8 = if own == 16 { sizes[sizes.len() - 1] } else { 0 }
+                let times = if own == 16 { z.take(2)? + 3 } else if own == 17 { z.take(3)? + 3 } else { z.take(7)? + 11 }
+                for _ in 0..times { sizes.push(size) }
+            }
+            if sizes.len() != letters + distances { fail BadFile { why: "The file is damaged" } }
+            z.letters = codes(sizes.view_of()[0..letters])?
+            z.distances = codes(sizes.view_of()[letters..])?
+            z.block = .Coded
+        },
+        _ => fail BadFile { why: "The file is damaged" },
+    }
+}
+
+/// Unpacks until `out` holds `want` bytes or the stream ends. False once it has ended.
+pub fn Inflate.more(mut z: Inflate, input: [u8], want: u64) -> bool fails { BadFile } {
+    while z.out.len() < want {
+        match z.block {
+            .Done => return false,
+            .Header => z.header(input)?,
+            .Stored => {
+                while z.stored > 0 && z.count >= 8 { let b = z.take(8)?; z.out.push(b.to_u8()); z.stored -= 1 }
+                let n = std.num.min(z.stored, input.len() - z.at)
+                if n < z.stored { fail BadFile { why: "The file ends early" } }
+                z.out.append_copy(input[z.at..z.at + n].to_vec())
+                z.at += n
+                z.stored = 0
+                z.block = if z.is_last { .Done } else { .Header }
+            },
+            .Coded => {
+                let letters = std.mem.take(mut z.letters)
+                let distances = std.mem.take(mut z.distances)
+                let ended = z.coded(input, want, letters, distances)?
+                if ended { z.block = if z.is_last { .Done } else { .Header } } else { z.letters = move letters; z.distances = move distances }
+            },
+        }
+    }
+    true
+}
+
+/// True at the end of the block.
+priv fn Inflate.coded(mut z: Inflate, input: [u8], want: u64, letters: Codes, distances: Codes) -> bool fails { BadFile } {
+    while z.out.len() < want {
+        z.fill(input)
+        let own = z.symbol(letters.table, letters.bits)?
+        if own < 256 { z.out.push(own.to_u8()); continue }
+        if own == 256 { return true }
+        if own > 285 { fail BadFile { why: "The file is damaged" } }
+        let size = LENGTHS[own - 257].to_u64() + z.take(LENGTH_BITS[own - 257].to_u64())?
+        z.fill(input)
+        let far = z.symbol(distances.table, distances.bits)?
+        if far > 29 { fail BadFile { why: "The file is damaged" } }
+        let back = STEPS[far].to_u64() + z.take(STEP_BITS[far].to_u64())?
+        if back > z.out.len() { fail BadFile { why: "The file is damaged" } }
+        let from = z.out.len() - back
+        for i in 0..size { let b = z.out[from + i]; z.out.push(b) }
+    }
+    false
+}
+
+/// Lets go of what has been read, and returns where reading goes on from.
+pub fn Inflate.drop(mut z: Inflate, read: u64) -> u64 {
+    let n = z.out.len()
+    let from = std.num.min(read, if n > WINDOW { n - WINDOW } else { 0 })
+    if from == 0 { return read }
+    let kept = z.out.view_of()[from..].to_vec()
+    z.out.truncate(0)
+    z.out.append_copy(kept)
+    read - from
+}
+
+/// One file in a zip.
+pub struct Packed { pub path: str, pub from: u64, pub size: u64, pub is_deflated: bool }
+
+priv fn le(b: [u8], at: u64, n: u64) -> u64 fails { BadFile } {
+    if at + n > b.len() { fail BadFile { why: "The file ends early" } }
+    let own: u64 = 0
+    for i in 0..n { own = own | (b[at + i].to_u64() << (i * 8)) }
+    own
+}
+
+/// What a zip holds, read from its directory at the end.
+pub fn packed(b: [u8]) -> Vec<Packed> fails { BadFile } {
+    if b.len() < 22 { fail BadFile { why: "The file ends early" } }
+    let end = b.len() - 22
+    while le(b, end, 4)? != 0x06054b50 { if end == 0 || b.len() - end > 65600 { fail BadFile { why: "This isn't an xlsx file" } }; end -= 1 }
+    let (count, at) = (le(b, end + 10, 2)?, le(b, end + 16, 4)?)
+    if (count == 0xffff || at == 0xffffffff) && end >= 20 && le(b, end - 20, 4)? == 0x07064b50 {
+        let far = le(b, end - 12, 8)?
+        count = le(b, far + 32, 8)?
+        at = le(b, far + 48, 8)?
+    }
+    let out: Vec<Packed> = []
+    for _ in 0..count {
+        if le(b, at, 4)? != 0x02014b50 { fail BadFile { why: "The file is damaged" } }
+        if le(b, at + 8, 2)? & 1 == 1 { fail BadFile { why: "This file has a password" } }
+        let (method, size, full, name, extra, note, local) = (le(b, at + 10, 2)?, le(b, at + 20, 4)?, le(b, at + 24, 4)?, le(b, at + 28, 2)?, le(b, at + 30, 2)?, le(b, at + 32, 2)?, le(b, at + 42, 4)?)
+        if at + 46 + name + extra > b.len() { fail BadFile { why: "The file ends early" } }
+        // Sizes past 4 GB are in the extra part, only the ones that don't fit.
+        let i = at + 46 + name
+        let stop = i + extra
+        while i + 4 <= stop {
+            let n = le(b, i + 2, 2)?
+            if le(b, i, 2)? == 1 {
+                let j = i + 4
+                if full == 0xffffffff { j += 8 }
+                if size == 0xffffffff { size = le(b, j, 8)?; j += 8 }
+                if local == 0xffffffff { local = le(b, j, 8)? }
+            }
+            i += 4 + n
+        }
+        let from = local + 30 + le(b, local + 26, 2)? + le(b, local + 28, 2)?
+        if from > b.len() || size > b.len() - from { fail BadFile { why: "The file ends early" } }
+        if method != 0 && method != 8 { fail BadFile { why: "The file is packed in a way this can't read" } }
+        out.push(Packed { path: std.text.from_utf8_lossy(b[at + 46..at + 46 + name]), from, size, is_deflated: method == 8 })
+        at += 46 + name + extra + note
+    }
+    out
+}

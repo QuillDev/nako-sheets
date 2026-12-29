@@ -1,0 +1,6 @@
+/// Works out one formula over a file.
+Package {
+    name: "sheets.cli"
+    entry: "sheets.cli.main"
+    deps: [Dep { name: "sheets.core" }]
+}

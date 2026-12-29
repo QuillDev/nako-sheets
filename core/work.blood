@@ -1,0 +1,455 @@
+/// Works out formulas.
+namespace sheets.core
+
+@derive(Copy)
+pub struct Cell { pub kind: u8 = EMPTY, pub value: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Span { pub sheet: u64, pub top: u64, pub left: u64, pub rows: u64, pub columns: u64 }
+
+/// Cells row by row.
+pub struct Block { pub rows: u64, pub columns: u64, pub cells: Vec<Cell> }
+
+pub enum Value { One(Cell), Range(Span), Many(Block) }
+
+/// What one function in a filled formula has read so far. The next row usually reads the same cells or a few more, so it goes on from here.
+struct Site { name: str = "", rows: u64 = 0, is_built: bool = false, index: Map<(u64, u8, u64), u64> = Map.new(), groups: Vec<Tally> = [], tally: Tally = Tally {} }
+
+/// `here` is the sheet a formula is on, and `now` the time as a date. `is_filling` is for a formula worked out on many rows.
+pub struct Work { pub here: u64 = 0, pub now: f64 = 0.0, pub is_filling: bool = false, step: u64 = 0, sites: Map<u64, Site> = Map.new() }
+
+/// The site of the function being worked out, ready to go on, or none the first time its cells are read.
+pub fn Work.site(mut w: Work, name: str, rows: u64) -> Option<Site> {
+    if !w.is_filling { return .None }
+    let own = w.sites.remove(w.step) ?? Site {}
+    if own.name == name && rows >= own.rows { return .Some(own) }
+    w.sites.insert(w.step, Site { name: name.clone() })
+    .None
+}
+
+pub fn Sheet.cell(s: Sheet, row: u64, column: u64) -> Cell {
+    if column >= s.columns.len() || row >= s.columns[column].kinds.len() { return Cell {} }
+    Cell { kind: s.columns[column].kinds[row], value: s.columns[column].values[row] }
+}
+
+priv fn number(x: f64) -> Cell { Cell { kind: NUMBER, value: x } }
+priv fn truth(x: bool) -> Cell { Cell { kind: BOOL, value: if x { 1.0 } else { 0.0 } } }
+priv fn words(mut b: Book, s: str) -> Cell { let id = b.texts.add(std.bytes.of_str(s)); Cell { kind: TEXT, value: id.to_f64() } }
+priv fn fault(mut b: Book, s: str) -> Cell { let id = b.texts.add(std.bytes.of_str(s)); Cell { kind: ERROR, value: id.to_f64() } }
+/// A number, unless it has none.
+priv fn finite(mut b: Book, x: f64) -> Cell { if std.f64.is_finite(x) { number(x) } else { fault(mut b, "#NUM!") } }
+
+/// How a cell reads as text.
+pub fn Book.shown(b: Book, c: Cell) -> str {
+    match c.kind {
+        TEXT => b.texts.text(c.value.to_u64()),
+        ERROR => b.texts.text(c.value.to_u64()),
+        BOOL => if c.value != 0.0 { "TRUE" } else { "FALSE" },
+        NUMBER => plain(c.value),
+        DATE => {
+            let (y, m, d) = date_of(c.value)
+            let day = "$y-${two(m)}-${two(d)}"
+            let left = std.f64.round((c.value - std.f64.floor(c.value)) * 86400.0).to_i64()
+            if left == 0 || left >= 86400 { day } else { "$day ${two(left / 3600)}:${two(left / 60 % 60)}:${two(left % 60)}" }
+        },
+        _ => "",
+    }
+}
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// Fifteen digits, as Excel keeps.
+priv fn plain(x: f64) -> str {
+    let s: str = ""
+    s.push_f64_shortest_compact(nako_round(x))
+    if s == "-0" { "0" } else { s }
+}
+priv fn nako_round(x: f64) -> f64 {
+    let size = std.f64.max(x, -x)
+    if size == 0.0 || !std.f64.is_finite(x) || size >= 1e15 || size < 1e-7 { return x }
+    let places = 14 - std.f64.floor(std.f64.log10(size)).to_i64()
+    if places <= 0 { return std.f64.round(x) }
+    if places > 22 { return x }
+    let scale = TENS[places.to_u64()]
+    std.f64.round(x * scale) / scale
+}
+
+/// A cell as a number for sums on it, or the error that stops it.
+pub fn Book.number_of(mut b: Book, c: Cell) -> Cell {
+    match c.kind {
+        ERROR => c,
+        TEXT => {
+            let raw = std.bytes.of_str(b.texts.text(c.value.to_u64()).trim())
+            if number_in(raw) is .Some(x) { number(x) } else if date_in(raw) is .Some(x) { number(x) } else { fault(mut b, "#VALUE!") }
+        },
+        _ => number(c.value),
+    }
+}
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+/// Below zero when `a` sorts first. Capitals don't matter.
+priv fn order(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { let (x, y) = (low(a[i]), low(b[i])); if x != y { return if x < y { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+/// Numbers sort before text, and text before true and false. An empty cell counts as the other side's zero.
+pub fn Book.compare(b: Book, x: Cell, y: Cell) -> i64 {
+    let (p, q) = (rank(x.kind, y.kind), rank(y.kind, x.kind))
+    if p != q { return if p < q { -1 } else { 1 } }
+    if p != 1 { return if x.value < y.value { -1 } else if x.value > y.value { 1 } else { 0 } }
+    if x.kind == y.kind && x.value == y.value { return 0 }
+    let empty: Vec<u8> = []
+    if x.kind == EMPTY { return order(empty, b.texts.raw(y.value.to_u64())) }
+    if y.kind == EMPTY { return order(b.texts.raw(x.value.to_u64()), empty) }
+    order(b.texts.raw(x.value.to_u64()), b.texts.raw(y.value.to_u64()))
+}
+priv fn rank(kind: u8, other: u8) -> u8 {
+    let k = if kind == EMPTY { other } else { kind }
+    if k == TEXT { 1 } else if k == BOOL { 2 } else { 0 }
+}
+
+pub fn Book.binary(mut b: Book, op: Op, x: Cell, y: Cell) -> Cell {
+    if x.kind == ERROR { return x }
+    if y.kind == ERROR { return y }
+    match op {
+        .Join => { let s = "${b.shown_plain(x)}${b.shown_plain(y)}"; words(mut b, s) },
+        .Equal => truth(b.compare(x, y) == 0),
+        .Differs => truth(b.compare(x, y) != 0),
+        .Less => truth(b.compare(x, y) < 0),
+        .LessEqual => truth(b.compare(x, y) <= 0),
+        .More => truth(b.compare(x, y) > 0),
+        .MoreEqual => truth(b.compare(x, y) >= 0),
+        _ => {
+            let (p, q) = (b.number_of(x), b.number_of(y))
+            if p.kind == ERROR { return p }
+            if q.kind == ERROR { return q }
+            let (m, n) = (p.value, q.value)
+            match op {
+                .Add => {
+                    let c = finite(mut b, m + n)
+                    // A date and a number make a date.
+                    if (x.kind == DATE) != (y.kind == DATE) && c.kind == NUMBER { Cell { kind: DATE, value: c.value } } else { c }
+                },
+                .Subtract => { let c = finite(mut b, m - n); if x.kind == DATE && y.kind != DATE && c.kind == NUMBER { Cell { kind: DATE, value: c.value } } else { c } },
+                .Multiply => finite(mut b, m * n),
+                .Divide => if n == 0.0 { fault(mut b, "#DIV/0!") } else { finite(mut b, m / n) },
+                _ => if m == 0.0 && n == 0.0 { fault(mut b, "#NUM!") } else if m == 0.0 && n < 0.0 { fault(mut b, "#DIV/0!") } else { finite(mut b, std.f64.pow(m, n)) },
+            }
+        },
+    }
+}
+/// As joined into text, where Excel writes a date as its number.
+pub fn Book.shown_plain(b: Book, c: Cell) -> str { if c.kind == DATE { plain(c.value) } else { b.shown(c) } }
+
+pub fn size_of(v: Value) -> (u64, u64) { match v { .One(_) => (1, 1), .Range(r) => (r.rows, r.columns), .Many(m) => (m.rows, m.columns) } }
+/// One of a value's cells. A single row or column repeats across a wider one.
+pub fn Book.at(b: Book, v: Value, row: u64, column: u64) -> Cell {
+    match v {
+        .One(c) => c,
+        .Range(r) => b.sheets[r.sheet].cell(r.top + (if r.rows == 1 { 0 } else { row }), r.left + (if r.columns == 1 { 0 } else { column })),
+        .Many(m) => {
+            let (i, j) = (if m.rows == 1 { 0 } else { row }, if m.columns == 1 { 0 } else { column })
+            if i < m.rows && j < m.columns { m.cells[i * m.columns + j] } else { Cell {} }
+        },
+    }
+}
+/// Rows of a value that can hold something.
+pub fn Book.filled(b: Book, v: Value) -> u64 {
+    if v is .Range(r) { let have = b.sheets[r.sheet].rows; if have > r.top { std.num.min(r.rows, have - r.top) } else { 0 } } else { size_of(v).0 }
+}
+
+/// Adds with the lost digits carried, so millions of cents still come out right.
+@derive(Copy)
+struct Sum { total: f64 = 0.0, lost: f64 = 0.0 }
+@inline
+pub fn Sum.add(mut s: Sum, x: f64) {
+    let t = s.total + x
+    s.lost += if std.f64.max(s.total, -s.total) >= std.f64.max(x, -x) { (s.total - t) + x } else { (x - t) + s.total }
+    s.total = t
+}
+pub fn Sum.all(s: Sum) -> f64 { s.total + s.lost }
+
+/// The numbers of some values together. Text inside a range is passed over, and text given directly has to be a number.
+struct Tally { sum: Sum = Sum {}, count: u64 = 0, least: f64 = 0.0, most: f64 = 0.0, filled: u64 = 0, is_date: bool = false, problem: Option<Cell> = .None }
+
+@inline
+pub fn Tally.take(mut t: Tally, kind: u8, x: f64) {
+    if kind == EMPTY { return }
+    t.filled += 1
+    if kind == NUMBER || kind == DATE {
+        if t.count == 0 { t.least = x; t.most = x; t.is_date = kind == DATE } else if x < t.least { t.least = x } else if x > t.most { t.most = x }
+        t.sum.add(x)
+        t.count += 1
+    } else if kind == ERROR && t.problem is .None { t.problem = .Some(Cell { kind, value: x }) }
+}
+pub fn Book.tally(mut b: Book, values: Vec<Value>) -> Tally {
+    let t = Tally {}
+    for v in values {
+        match v {
+            .One(c) => if c.kind == TEXT || c.kind == BOOL { let own = b.number_of(c); t.take(own.kind, own.value) } else { t.take(c.kind, c.value) },
+            .Many(m) => for c in m.cells { t.take(c.kind, c.value) },
+            .Range(r) => for j in r.left..std.num.min(r.left + r.columns, b.sheets[r.sheet].columns.len()) {
+                let kinds: [u8] = b.sheets[r.sheet].columns[j].kinds.view_of()
+                let values: [f64] = b.sheets[r.sheet].columns[j].values.view_of()
+                for i in r.top..std.num.min(r.top + r.rows, kinds.len()) { t.take(kinds[i], values[i]) }
+            },
+        }
+    }
+    t
+}
+pub fn Book.numbers(b: Book, v: Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for j in 0..size_of(v).1 { for i in 0..b.filled(v) { let c = b.at(v, i, j); if c.kind == NUMBER || c.kind == DATE { out.push(c.value) } } }
+    out
+}
+
+/// What SUMIF and its kind look for, such as `">=10"` or `"East*"`.
+struct Test { op: Op = .Equal, number: Option<f64> = .None, text: Vec<u8> = [], kind: u8 = EMPTY, is_wild: bool = false }
+pub fn Book.test_of(b: Book, c: Cell) -> Test {
+    if c.kind != TEXT { return Test { number: .Some(c.value), kind: if c.kind == EMPTY || c.kind == DATE { NUMBER } else { c.kind } } }
+    let raw = b.texts.text(c.value.to_u64())
+    let t = Test { kind: TEXT }
+    let skip: u64 = 0
+    for (mark, op) in [("<=", Op.LessEqual), (">=", Op.MoreEqual), ("<>", Op.Differs), ("<", Op.Less), (">", Op.More), ("=", Op.Equal)] {
+        if raw.starts_with(mark) { t.op = op; skip = mark.len(); break }
+    }
+    t.text = std.bytes.of_str(raw[skip..].clone())
+    let word = upper(raw[skip..].clone())
+    if word == "TRUE" || word == "FALSE" { t.kind = BOOL; t.number = .Some(if word == "TRUE" { 1.0 } else { 0.0 }); return t }
+    t.number = number_in(t.text)
+    if t.number is .None { t.number = date_in(t.text) }
+    if t.number is .Some(_) { t.kind = NUMBER }
+    for x in t.text { if x == '*' || x == '?' || x == '~' { t.is_wild = true } }
+    t
+}
+priv fn wild(p: [u8], s: [u8]) -> bool {
+    let (i, j, star, mark) = (0u64, 0u64, p.len(), 0u64)
+    while j < s.len() {
+        let is_plain = i + 1 < p.len() && p[i] == '~'
+        let c: u8 = if is_plain { p[i + 1] } else if i < p.len() { p[i] } else { 0 }
+        if i < p.len() && c == '*' && !is_plain { star = i; mark = j; i += 1 } else if i < p.len() && ((c == '?' && !is_plain) || low(c) == low(s[j])) { i += if is_plain { 2 } else { 1 }; j += 1 } else if star < p.len() { i = star + 1; mark += 1; j = mark } else { return false }
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+priv fn by(op: Op, x: i64) -> bool {
+    match op { .Equal => x == 0, .Differs => x != 0, .Less => x < 0, .LessEqual => x <= 0, .More => x > 0, _ => x >= 0 }
+}
+pub fn Book.passes(b: Book, t: Test, c: Cell) -> bool {
+    if t.number is .Some(x) {
+        let is_number = c.kind == NUMBER || c.kind == DATE
+        if (t.kind == BOOL && c.kind == BOOL) || (t.kind == NUMBER && is_number) { return by(t.op, if c.value < x { -1 } else if c.value > x { 1 } else { 0 }) }
+        // Text that reads as the same number counts as equal.
+        if c.kind == TEXT && t.kind == NUMBER && (t.op is .Equal | .Differs) { if number_in(b.texts.raw(c.value.to_u64())) is .Some(own) { return by(t.op, if own == x { 0 } else { 1 }) } }
+        return t.op is .Differs
+    }
+    if t.text.is_empty() {
+        let is_blank = c.kind == EMPTY || (c.kind == TEXT && b.texts.raw(c.value.to_u64()).len() == 0)
+        return if t.op is .Differs { c.kind != EMPTY } else { is_blank && t.op is .Equal }
+    }
+    if c.kind != TEXT { return t.op is .Differs }
+    let own = b.texts.raw(c.value.to_u64())
+    if t.is_wild && (t.op is .Equal | .Differs) { return wild(t.text, own) == (t.op is .Equal) }
+    if (t.op is .Equal) && own.len() != t.text.len() { return false }
+    by(t.op, order(own, t.text))
+}
+
+/// SUMIFS and its kind. `what` is what to total, or none to count.
+pub fn Book.tally_if(mut b: Book, what: Option<Value>, ranges: Vec<Value>, tests: Vec<Test>) -> Tally {
+    let (t, first) = (Tally {}, size_of(ranges[0]))
+    for r in ranges { if size_of(r) != first { t.problem = .Some(fault(mut b, "#VALUE!")); return t } }
+    let (rows, columns) = first
+    // Rows past the data matter only when an empty cell passes and is counted.
+    let last: u64 = 0
+    for r in ranges { last = std.num.max(last, b.filled(r)) }
+    if what is .Some(v) { last = std.num.max(last, b.filled(v)) }
+    let empties = true
+    for one in tests { if !b.passes(one, Cell {}) { empties = false } }
+    let end = std.num.min(rows, last)
+    for j in 0..columns {
+        for i in 0..end {
+            let ok = true
+            for k in 0..tests.len() { if !b.passes(tests[k], b.at(ranges[k], i, j)) { ok = false; break } }
+            if !ok { continue }
+            if what is .Some(v) { let c = b.at(v, i, j); t.take(c.kind, c.value) } else { t.count += 1 }
+        }
+    }
+    if what is .None && empties { t.count += (rows - end) * columns }
+    t
+}
+
+/// The key a cell has for an equals test, where text that reads as a number counts as it.
+priv fn Book.test_key(mut b: Book, c: Cell) -> (u8, u64) {
+    if c.kind == TEXT { if number_in(b.texts.raw(c.value.to_u64())) is .Some(x) { return b.key_of(number(x)) } }
+    b.key_of(c)
+}
+
+/// `tally_if`, keeping totals for every combination of values when the formula is filled down and only asks for equal ones.
+pub fn Work.tally_if(mut w: Work, mut b: Book, what: Option<Value>, ranges: Vec<Value>, tests: Vec<Test>) -> Tally {
+    let (rows, name) = (b.filled(ranges[0]), "")
+    let is_simple = w.is_filling
+    for t in tests { if !(t.op is .Equal) || t.is_wild || (t.number is .None && t.text.is_empty()) { is_simple = false } }
+    let all = ranges.clone()
+    if what is .Some(v) { all.push(v.clone()) }
+    for v in all {
+        if size_of(v) != size_of(ranges[0]) || size_of(v).1 != 1 { is_simple = false }
+        rows = std.num.max(rows, b.filled(v))
+        if v is .Range(r) { name.push("${r.sheet} ${r.top} ${r.left},") } else { is_simple = false }
+    }
+    if !is_simple { return b.tally_if(what, ranges, tests) }
+    let site = w.site(name, rows) ?? return b.tally_if(what, ranges, tests)
+    for i in site.rows..rows {
+        let id: u64 = 0
+        for v in ranges {
+            let (kind, own) = b.test_key(b.at(v, i, 0))
+            if kind == EMPTY || kind == ERROR { id = std.u64.MAX; break }
+            let next = site.index.lookup((id, kind, own)) ?? site.index.len() + 1
+            if next > site.index.len() { site.index.insert((id, kind, own), next) }
+            id = next
+        }
+        if id == std.u64.MAX { continue }
+        while site.groups.len() <= id { site.groups.push(Tally {}) }
+        if what is .Some(v) { let c = b.at(v, i, 0); site.groups[id].take(c.kind, c.value) } else { site.groups[id].count += 1 }
+    }
+    site.rows = rows
+    let id: u64 = 0
+    for t in tests {
+        let c = if t.number is .Some(x) { Cell { kind: t.kind, value: x } } else { let own = b.texts.add(t.text); Cell { kind: TEXT, value: own.to_f64() } }
+        let (kind, own) = b.key_of(c)
+        id = site.index.lookup((id, kind, own)) ?? std.u64.MAX
+        if id == std.u64.MAX { break }
+    }
+    let out = if id < site.groups.len() { site.groups[id].clone() } else { Tally {} }
+    w.sites.insert(w.step, move site)
+    out
+}
+
+/// `tally`, going on from the row above for a range that only grows, as in a running total.
+pub fn Work.tally(mut w: Work, mut b: Book, values: Vec<Value>) -> Tally {
+    if !w.is_filling || values.len() != 1 { return b.tally(values) }
+    let .Range(r) = values[0] else { return b.tally(values) }
+    let site = w.site("${r.sheet} ${r.top} ${r.left} ${r.columns}", r.rows) ?? return b.tally(values)
+    for i in site.rows..std.num.max(b.filled(values[0]), site.rows) { for j in 0..r.columns { let c = b.at(values[0], i, j); site.tally.take(c.kind, c.value) } }
+    site.rows = std.num.max(b.filled(values[0]), site.rows)
+    let out = site.tally.clone()
+    w.sites.insert(w.step, move site)
+    out
+}
+
+/// Where a lookup value is along a row or column. `mode` is 0 for exact, -1 for exact or the next smaller, 1 for the next larger.
+pub fn Work.place(mut w: Work, mut b: Book, what: Cell, v: Value, mode: i64, wilds: bool) -> Option<u64> {
+    let (rows, columns) = size_of(v)
+    let down = columns == 1
+    let n = if down { b.filled(v) } else { columns }
+    let check = b.test_of(what)
+    let is_wild = wilds && what.kind == TEXT && check.is_wild && mode == 0
+    if mode == 0 && !is_wild && down && w.is_filling && v is .Range(r) {
+        if w.site("${r.sheet} ${r.top} ${r.left}", n) is .Some(site) {
+            for i in site.rows..n { let (kind, own) = b.key_of(b.at(v, i, 0)); if kind != EMPTY && !site.index.contains((0, kind, own)) { site.index.insert((0, kind, own), i) } }
+            site.rows = n
+            let (kind, own) = b.key_of(what)
+            let found = site.index.lookup((0, kind, own))
+            w.sites.insert(w.step, move site)
+            return found
+        }
+    }
+    let best: Option<u64> = .None
+    let held = Cell {}
+    for i in 0..n {
+        let c = if down { b.at(v, i, 0) } else { b.at(v, 0, i) }
+        if c.kind == EMPTY || c.kind == ERROR || rank(c.kind, c.kind) != rank(what.kind, what.kind) { continue }
+        if is_wild { if wild(check.text, b.texts.raw(c.value.to_u64())) { return .Some(i) }; continue }
+        let own = b.compare(c, what)
+        if own == 0 { return .Some(i) }
+        if mode < 0 && own < 0 && (best is .None || b.compare(c, held) > 0) { best = .Some(i); held = c }
+        if mode > 0 && own > 0 && (best is .None || b.compare(c, held) < 0) { best = .Some(i); held = c }
+    }
+    best
+}
+/// The last cell not above a value, in a column sorted upwards.
+pub fn Book.place_sorted(b: Book, what: Cell, v: Value) -> Option<u64> {
+    let down = size_of(v).1 == 1
+    let (from, to) = (0u64, if down { b.filled(v) } else { size_of(v).1 })
+    while from < to {
+        let middle = (from + to) / 2
+        let c = if down { b.at(v, middle, 0) } else { b.at(v, 0, middle) }
+        if b.compare(c, what) <= 0 { from = middle + 1 } else { to = middle }
+    }
+    if from == 0 { .None } else { .Some(from - 1) }
+}
+/// The same for cells a lookup treats as equal.
+pub fn Book.key_of(mut b: Book, c: Cell) -> (u8, u64) {
+    if c.kind != TEXT { return (if c.kind == DATE { NUMBER } else { c.kind }, (if c.value == 0.0 { 0.0 } else { c.value }).to_bits()) }
+    let folded: Vec<u8> = [low(x) for x in b.texts.raw(c.value.to_u64())]
+    (TEXT, b.texts.add(folded))
+}
+
+/// The part of a value from a row and column on.
+pub fn Book.piece(b: Book, v: Value, row: u64, column: u64, rows: u64, columns: u64) -> Value {
+    if v is .Range(r) { return .Range(Span { sheet: r.sheet, top: r.top + row, left: r.left + column, rows, columns }) }
+    let cells: Vec<Cell> = []
+    for i in 0..rows { for j in 0..columns { cells.push(b.at(v, row + i, column + j)) } }
+    .Many(Block { rows, columns, cells })
+}
+
+/// Does the same to every cell of some values of matching sizes.
+pub fn Book.each(mut b: Book, args: Vec<Value>, f: (mut Book, [Cell]) -> Cell) -> Value {
+    let (rows, columns, is_one) = (1u64, 1u64, true)
+    for v in args { let (r, c) = size_of(v); rows = std.num.max(rows, r); columns = std.num.max(columns, c); if r * c != 1 { is_one = false } }
+    let own: Vec<Cell> = [Cell {} for _ in 0..args.len()]
+    if is_one {
+        for k in 0..args.len() { own[k] = b.at(args[k], 0, 0) }
+        return .One(f(mut b, own))
+    }
+    // Past the data every row is the same, so a whole column stops where the sheet does.
+    let cells: Vec<Cell> = Vec.with_capacity(rows * columns)
+    for i in 0..rows { for j in 0..columns { for k in 0..args.len() { own[k] = b.at(args[k], i, j) }; cells.push(f(mut b, own)) } }
+    .Many(Block { rows, columns, cells })
+}
+
+pub fn Work.span(w: Work, mut b: Book, a: Area, down: i64, across: i64) -> Value {
+    let sheet = w.here
+    if !a.sheet.is_empty() {
+        sheet = b.sheets.len()
+        for i in 0..b.sheets.len() { if upper(b.sheets[i].name) == upper(a.sheet) { sheet = i } }
+        if sheet == b.sheets.len() { return .One(fault(mut b, "#REF!")) }
+    }
+    let (top, bottom, left, right) = (a.top.to_i64(), a.bottom.to_i64(), a.left.to_i64(), a.right.to_i64())
+    if a.fixed & 1 == 0 && a.bottom != OPEN_END { top += down }
+    if a.fixed & 4 == 0 && a.bottom != OPEN_END { bottom += down }
+    if a.fixed & 2 == 0 && a.right != OPEN_END { left += across }
+    if a.fixed & 8 == 0 && a.right != OPEN_END { right += across }
+    if top < 0 || left < 0 || bottom < 0 || right < 0 { return .One(fault(mut b, "#REF!")) }
+    if a.bottom == OPEN_END { let most: u64 = 1; for s in b.sheets { most = std.num.max(most, s.rows) }; bottom = std.num.max(most.to_i64() - 1, top) }
+    if a.right == OPEN_END { let most: u64 = 1; for s in b.sheets { most = std.num.max(most, s.columns.len()) }; right = std.num.max(most.to_i64() - 1, left) }
+    let (t, u) = (std.num.min(top, bottom), std.num.max(top, bottom))
+    let (l, r) = (std.num.min(left, right), std.num.max(left, right))
+    .Range(Span { sheet, top: t.to_u64(), left: l.to_u64(), rows: (u - t + 1).to_u64(), columns: (r - l + 1).to_u64() })
+}
+
+/// Works out a formula. `down` and `across` are how far it was filled from where it was written.
+pub fn Work.run(mut w: Work, mut b: Book, steps: Vec<Node>, down: i64 = 0, across: i64 = 0) -> Value {
+    let stack: Vec<Value> = []
+    for i in 0..steps.len() {
+        w.step = i
+        match steps[i] {
+            .Number(x) => stack.push(.One(number(x))),
+            .Text(s) => stack.push(.One(words(mut b, s))),
+            .Bool(x) => stack.push(.One(truth(x))),
+            .Fault(s) => stack.push(.One(fault(mut b, s))),
+            .Missing => stack.push(.One(Cell {})),
+            .Range(a) => stack.push(w.span(mut b, a, down, across)),
+            .Negate => { let args = last(mut stack, 1); stack.push(b.each(args, { mut b, c => { let x = b.number_of(c[0]); if x.kind == ERROR { x } else { number(-x.value) } } })) },
+            .Percent => { let args = last(mut stack, 1); stack.push(b.each(args, { mut b, c => { let x = b.number_of(c[0]); if x.kind == ERROR { x } else { number(x.value / 100.0) } } })) },
+            .Binary(op) => { let args = last(mut stack, 2); stack.push(b.each(args, { mut b, c => b.binary(op, c[0], c[1]) })) },
+            .Call { name, count } => { let args = last(mut stack, count); let v = w.call(mut b, name, args); stack.push(move v) },
+        }
+    }
+    let left = last(mut stack, 1)
+    left.pop() ?? Value.One(Cell {})
+}
+priv fn last(mut stack: Vec<Value>, n: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for _ in 0..n { if (try stack.pop()).ok() is .Some(v) { out.push(v.clone()) } }
+    out.reverse()
+    out
+}

@@ -1,0 +1,298 @@
+/// Reads Excel workbooks. Each sheet is unpacked and read a few megabytes at a time.
+namespace sheets.core
+
+priv const PIECE: u64 = 4_194_304
+
+/// Where a byte pattern starts from `at` on, or the end.
+priv fn find(b: [u8], at: u64, what: [u8]) -> u64 {
+    let (i, n) = (at, what.len())
+    while i + n <= b.len() {
+        if b[i] == what[0] {
+            let same = true
+            for j in 1..n { if b[i + j] != what[j] { same = false; break } }
+            if same { return i }
+        }
+        i += 1
+    }
+    b.len()
+}
+
+/// What an attribute of the tag in `b` is set to. Empty without it.
+priv fn attribute(b: [u8], name: [u8]) -> (u64, u64) {
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && b[i] != ' ' && b[i] != '\n' && b[i] != '\t' && b[i] != '\r' { i += 1 }
+        while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+        let from = i
+        while i < b.len() && b[i] != '=' { i += 1 }
+        if i + 1 >= b.len() { break }
+        let is_it = std.bytes.eq(b[from..i], name)
+        let mark = b[i + 1]
+        let start = i + 2
+        i = start
+        while i < b.len() && b[i] != mark { i += 1 }
+        if is_it { return (start, i) }
+        i += 1
+    }
+    (0, 0)
+}
+priv fn own(b: [u8], name: [u8]) -> str { let (from, to) = attribute(b, name); unescaped(b[from..to]) }
+
+priv fn unescaped(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    unescape(b, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn unescape(b: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '&' { out.push_byte(b[i]); i += 1; continue }
+        let end = i + 1
+        while end < b.len() && b[end] != ';' && end - i < 12 { end += 1 }
+        if end >= b.len() || b[end] != ';' { out.push_byte('&'); i += 1; continue }
+        let word = b[i + 1..end]
+        if std.bytes.eq(word, b"amp") { out.push_byte('&') } else if std.bytes.eq(word, b"lt") { out.push_byte('<') } else if std.bytes.eq(word, b"gt") { out.push_byte('>') } else if std.bytes.eq(word, b"quot") { out.push_byte('"') } else if std.bytes.eq(word, b"apos") { out.push_byte('\'') } else if word.len() > 1 && word[0] == '#' { push_point(mut out, point_of(word[1..])) } else { out.push_bytes(b[i..end + 1]) }
+        i = end + 1
+    }
+}
+priv fn point_of(b: [u8]) -> u64 {
+    let is_hex = b[0] == 'x' || b[0] == 'X'
+    let point: u64 = 0
+    for c in (if is_hex { b[1..] } else { b }) {
+        let digit = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u64() + 10 } else { return 0xfffd }
+        point = point * (if is_hex { 16 } else { 10 }) + digit
+    }
+    if point > 0x10ffff || (point >= 0xd800 && point < 0xe000) { 0xfffd } else { point }
+}
+priv fn push_point(mut out: std.bytes.Bytes, p: u64) {
+    if p < 128 { out.push_byte(p.to_u8()) } else if p < 2048 { out.push_byte((192 | (p >> 6)).to_u8()); out.push_byte((128 | (p & 63)).to_u8()) } else if p < 65536 { out.push_byte((224 | (p >> 12)).to_u8()); out.push_byte((128 | ((p >> 6) & 63)).to_u8()); out.push_byte((128 | (p & 63)).to_u8()) } else { out.push_byte((240 | (p >> 18)).to_u8()); out.push_byte((128 | ((p >> 12) & 63)).to_u8()); out.push_byte((128 | ((p >> 6) & 63)).to_u8()); out.push_byte((128 | (p & 63)).to_u8()) }
+}
+
+/// The text of every `<t>` in a piece, leaving out reading hints.
+priv fn text_in(b: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < b.len() {
+        i = find(b, i, b"<")
+        if i + 2 >= b.len() { return }
+        if b[i + 1] == 'r' && b[i + 2] == 'P' && i + 3 < b.len() && b[i + 3] == 'h' { i = find(b, i, b"</rPh>"); continue }
+        let end = find(b, i, b">")
+        if end >= b.len() { return }
+        if b[i + 1] == 't' && (b[i + 2] == '>' || b[i + 2] == ' ') && b[end - 1] != '/' {
+            let to = find(b, end, b"</t>")
+            unescape(b[end + 1..to], mut out)
+            i = to
+        } else { i = end + 1 }
+    }
+}
+
+struct Loading { row: u64 = 0, column: u64 = 0, shared: Vec<u32> = [], dates: Vec<bool> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Reads whole items from `b` and returns how far it got. Something cut off at the end waits for the next piece.
+priv fn shared_in(b: [u8], from: u64, mut l: Loading, mut texts: Texts) -> u64 {
+    let i = from
+    loop {
+        let start = find(b, i, b"<si")
+        if start >= b.len() { return std.num.max(i, if b.len() > 2 { b.len() - 2 } else { 0 }) }
+        let open = find(b, start, b">")
+        if open >= b.len() { return start }
+        l.text.clear()
+        let end = open + 1
+        if b[open - 1] != '/' {
+            let to = find(b, open, b"</si>")
+            if to >= b.len() { return start }
+            text_in(b[open + 1..to], mut l.text)
+            end = to + 5
+        }
+        l.shared.push(texts.add(l.text.view_of()).to_u32())
+        i = end
+    }
+}
+
+priv fn cells_in(b: [u8], from: u64, mut l: Loading, mut s: Sheet, mut texts: Texts) -> u64 fails { BadFile } {
+    let i = from
+    loop {
+        while i < b.len() && b[i] != '<' { i += 1 }
+        if i + 5 >= b.len() { return i }
+        let (c, after) = (b[i + 1], b[i + 2])
+        let is_gap = after == ' ' || after == '>' || after == '/'
+        if c == 'r' && after == 'o' && b[i + 3] == 'w' {
+            let end = find(b, i, b">")
+            if end >= b.len() { return i }
+            let (x, y) = attribute(b[i..end], b"r")
+            if y > x { l.row = whole(b[i + x..i + y])? - 1 }
+            l.column = 0
+            i = end + 1
+            if b[end - 1] == '/' { l.row += 1 }
+            continue
+        }
+        if c == '/' && after == 'r' && b[i + 3] == 'o' { l.row += 1; i += 6; continue }
+        if c != 'c' || !is_gap { i += 1; continue }
+        let open = find(b, i, b">")
+        if open >= b.len() { return i }
+        let to = open
+        if b[open - 1] != '/' { to = find(b, open, b"</c>"); if to >= b.len() { return i } }
+        one_cell(b[i..open], b[std.num.min(open + 1, to)..to], mut l, mut s, mut texts)?
+        l.column += 1
+        i = to + 1
+    }
+}
+
+priv fn whole(b: [u8]) -> u64 fails { BadFile } {
+    let n: u64 = 0
+    for c in b { if c < '0' || c > '9' || n > 99_999_999 { fail BadFile { why: "The file is damaged" } }; n = n * 10 + (c - '0').to_u64() }
+    if n == 0 { fail BadFile { why: "The file is damaged" } }
+    n
+}
+
+priv fn one_cell(tag: [u8], body: [u8], mut l: Loading, mut s: Sheet, mut texts: Texts) fails { BadFile } {
+    let (x, y) = attribute(tag, b"r")
+    if y > x {
+        let (at, column) = (x, 0u64)
+        while at < y && tag[at] >= 'A' && tag[at] <= 'Z' && at - x < 3 { column = column * 26 + (tag[at] - 'A').to_u64() + 1; at += 1 }
+        if column == 0 { fail BadFile { why: "The file is damaged" } }
+        l.column = column - 1
+        l.row = whole(tag[at..y])? - 1
+    }
+    if body.is_empty() { return }
+    let (t0, t1) = attribute(tag, b"t")
+    let kind: u8 = if t1 == t0 { 'n' } else if t1 - t0 == 1 { tag[t0] } else if tag[t0] == 'i' { 'i' } else { 't' }
+    if kind == 'i' {
+        l.text.clear()
+        text_in(body, mut l.text)
+        let id = texts.add(l.text.view_of())
+        s.put(l.row, l.column, TEXT, id.to_f64())
+        return
+    }
+    let open = find(body, 0, b"<v")
+    if open >= body.len() { return }
+    let from = find(body, open, b">") + 1
+    let to = find(body, open, b"</v>")
+    if from >= to { return }
+    let v = body[from..to]
+    if kind == 's' {
+        let id: u64 = 0
+        for c in v { if c < '0' || c > '9' || id > 4_294_967_295 { fail BadFile { why: "The file is damaged" } }; id = id * 10 + (c - '0').to_u64() }
+        if id >= l.shared.len() { fail BadFile { why: "The file is damaged" } }
+        s.put(l.row, l.column, TEXT, l.shared[id].to_f64())
+    } else if kind == 'b' { s.put(l.row, l.column, BOOL, if v[0] == '1' { 1.0 } else { 0.0 }) } else if kind == 'n' {
+        let (s0, s1) = attribute(tag, b"s")
+        let style: u64 = 0
+        for c in tag[s0..s1] { if c >= '0' && c <= '9' && style < 1_000_000 { style = style * 10 + (c - '0').to_u64() } }
+        let is_date = style < l.dates.len() && l.dates[style]
+        let number = number_in(v) ?? fail BadFile { why: "The file is damaged" }
+        s.put(l.row, l.column, if is_date { DATE } else { NUMBER }, number)
+    } else {
+        l.text.clear()
+        unescape(v, mut l.text)
+        let id = texts.add(l.text.view_of())
+        s.put(l.row, l.column, if kind == 'e' { ERROR } else { TEXT }, id.to_f64())
+    }
+}
+
+/// All of a small part, such as the list of sheets.
+priv fn part(b: [u8], files: Vec<Packed>, path: str) -> Vec<u8> fails { BadFile } {
+    for f in files {
+        if f.path != path { continue }
+        let input = b[f.from..f.from + f.size]
+        if !f.is_deflated { return input.to_vec() }
+        let z = Inflate {}
+        while z.more(input, z.out.len() + PIECE)? { if z.out.len() > 268_435_456 { fail BadFile { why: "The file is damaged" } } }
+        return std.mem.take(mut z.out)
+    }
+    []
+}
+
+/// Which cell styles show a date.
+priv fn dates_in(b: [u8]) -> Vec<bool> {
+    let custom: Set<str> = Set.new()
+    let i = find(b, 0, b"<numFmt ")
+    while i < b.len() {
+        let end = find(b, i, b">")
+        if is_date_look(own(b[i..end], b"formatCode")) { let _ = custom.insert(own(b[i..end], b"numFmtId")) }
+        i = find(b, end, b"<numFmt ")
+    }
+    let out: Vec<bool> = []
+    let from = find(b, 0, b"<cellXfs")
+    let to = find(b, from, b"</cellXfs>")
+    i = find(b[..to], from, b"<xf ")
+    while i < to {
+        let end = find(b, i, b">")
+        let id = own(b[i..end], b"numFmtId")
+        let n = std.num.parse_u64(id) ?? 0
+        out.push((n >= 14 && n <= 22) || (n >= 45 && n <= 47) || custom.contains(id))
+        i = find(b[..to], std.num.min(end, to), b"<xf ")
+    }
+    out
+}
+
+/// A format with a day, month, year or hour outside quotes and brackets.
+priv fn is_date_look(look: str) -> bool {
+    let (quoted, bracketed, skip) = (false, false, false)
+    for c in std.bytes.of_str(look) {
+        if skip { skip = false; continue }
+        if c == '\\' || c == '_' || c == '*' { skip = true } else if c == '"' { quoted = !quoted } else if quoted { continue } else if c == '[' { bracketed = true } else if c == ']' { bracketed = false } else if !bracketed {
+            let low = c | 32
+            if low == 'y' || low == 'd' || low == 'm' || low == 'h' { return true }
+        }
+    }
+    false
+}
+
+pub fn read_xlsx(b: [u8]) -> Book fails { BadFile } {
+    let files = packed(b)?
+    let book = Book {}
+    let l = Loading {}
+    let list = part(b, files, "xl/workbook.xml")?
+    if list.is_empty() { fail BadFile { why: "This isn't an xlsx file" } }
+    let links = part(b, files, "xl/_rels/workbook.xml.rels")?
+    l.dates = dates_in(part(b, files, "xl/styles.xml")?)
+    // Old Mac workbooks count days from 1904.
+    let is_1904 = find(list, 0, b"date1904=\"1\"") < list.len() || find(list, 0, b"date1904=\"true\"") < list.len()
+    if is_1904 { fail BadFile { why: "This workbook counts dates from 1904, which this can't read yet" } }
+    for f in files {
+        if f.path != "xl/sharedStrings.xml" { continue }
+        let input = b[f.from..f.from + f.size]
+        if !f.is_deflated { let _ = shared_in(input, 0, mut l, mut book.texts); break }
+        let (z, read, going) = (Inflate {}, 0u64, true)
+        while going {
+            going = z.more(input, z.out.len() + PIECE)?
+            read = shared_in(z.out, read, mut l, mut book.texts)
+            read = z.drop(read)
+        }
+    }
+    let i = find(list, 0, b"<sheet ")
+    while i < list.len() {
+        let end = find(list, i, b">")
+        let tag = list.view_of()[i..end]
+        let (name, id) = (own(tag, b"name"), own(tag, b"r:id"))
+        i = find(list, end, b"<sheet ")
+        let path: str = ""
+        let j = find(links, 0, b"<Relationship ")
+        while j < links.len() {
+            let stop = find(links, j, b">")
+            let link = links.view_of()[j..stop]
+            if own(link, b"Id") == id { path = own(link, b"Target") }
+            j = find(links, stop, b"<Relationship ")
+        }
+        path = if path.starts_with("/") { path[1..].clone() } else { "xl/$path" }
+        if !path.contains("worksheets/") { continue }
+        let s = Sheet { name: move name }
+        l.row = 0
+        l.column = 0
+        for f in files {
+            if f.path != path { continue }
+            let input = b[f.from..f.from + f.size]
+            if !f.is_deflated { let _ = cells_in(input, 0, mut l, mut s, mut book.texts)?; break }
+            let (z, read, going) = (Inflate {}, 0u64, true)
+            while going {
+                going = z.more(input, z.out.len() + PIECE)?
+                read = cells_in(z.out, read, mut l, mut s, mut book.texts)?
+                read = z.drop(read)
+            }
+        }
+        book.sheets.push(move s)
+    }
+    if book.sheets.is_empty() { fail BadFile { why: "This workbook has no sheets" } }
+    book
+}

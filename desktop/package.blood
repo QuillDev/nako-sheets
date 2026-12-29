@@ -1,0 +1,14 @@
+/// The spreadsheet window.
+Package {
+    name: "sheets.desktop"
+    version: "0.1.0"
+    entry: "sheets.desktop.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "sheets.core" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "nako.ui", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
+    ]
+}

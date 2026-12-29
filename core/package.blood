@@ -1,0 +1,2 @@
+/// Reads giant sheets and works out Excel formulas over them.
+Package { name: "sheets.core" }

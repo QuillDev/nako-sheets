@@ -1,0 +1,79 @@
+/// Cells kept by column: one byte for what a cell is and eight for its value, so a hundred million fit in about a gigabyte.
+namespace sheets.core
+
+pub const EMPTY: u8 = 0
+pub const NUMBER: u8 = 1
+pub const TEXT: u8 = 2
+pub const BOOL: u8 = 3
+pub const ERROR: u8 = 4
+/// A number shown as a date, in days since the end of 1899.
+pub const DATE: u8 = 5
+
+/// Every different text once, end to end in one buffer. `slots` finds a text by its hash.
+pub struct Texts { bytes: Vec<u8> = [], ends: Vec<u64> = [], slots: Vec<u32> = [] }
+
+priv fn hash_of(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()).wrapping_mul(1099511628211) }
+    h ^ (h >> 32)
+}
+
+pub fn Texts.len(t: Texts) -> u64 { t.ends.len() }
+pub fn Texts.raw(t: Texts, id: u64) -> [u8] {
+    let from: u64 = if id == 0 { 0 } else { t.ends[id - 1] }
+    t.bytes[from..t.ends[id]]
+}
+pub fn Texts.text(t: Texts, id: u64) -> str { std.text.from_utf8_lossy(t.raw(id)) }
+
+priv fn Texts.grow(mut t: Texts) {
+    let size = std.num.max(t.slots.len() * 2, 1024)
+    let slots: Vec<u32> = Vec.filled(size, 0)
+    for id in 0..t.ends.len() {
+        let at = hash_of(t.raw(id)) % size
+        while slots[at] != 0 { at = (at + 1) % size }
+        slots[at] = (id + 1).to_u32()
+    }
+    t.slots = move slots
+}
+
+/// The number for a text, adding it the first time.
+pub fn Texts.add(mut t: Texts, b: [u8]) -> u64 {
+    if (t.ends.len() + 1) * 2 > t.slots.len() { t.grow() }
+    let at = hash_of(b) % t.slots.len()
+    while t.slots[at] != 0 {
+        let id = t.slots[at].to_u64() - 1
+        if std.bytes.eq(t.raw(id), b) { return id }
+        at = (at + 1) % t.slots.len()
+    }
+    let id = t.ends.len()
+    t.bytes.append_copy(b.to_vec())
+    t.ends.push(t.bytes.len())
+    t.slots[at] = (id + 1).to_u32()
+    id
+}
+
+/// `values` holds a number as it is, a text as its place in `Texts`, and a bool as 0 or 1.
+pub struct Column { pub kinds: Vec<u8> = [], pub values: Vec<f64> = [] }
+
+pub struct Sheet { pub name: str = "Sheet1", pub columns: Vec<Column> = [], pub rows: u64 = 0 }
+
+pub struct Book { pub sheets: Vec<Sheet> = [], pub texts: Texts = Texts {} }
+
+/// Puts a value in a cell. Rows skipped on the way down stay empty.
+pub fn Sheet.put(mut s: Sheet, row: u64, column: u64, kind: u8, value: f64) {
+    while s.columns.len() <= column { s.columns.push(Column {}) }
+    if row >= s.rows { s.rows = row + 1 }
+    let have = s.columns[column].kinds.len()
+    if row < have {
+        s.columns[column].kinds[row] = kind
+        s.columns[column].values[row] = value
+        return
+    }
+    for _ in have..row { s.columns[column].kinds.push(EMPTY); s.columns[column].values.push(0.0) }
+    s.columns[column].kinds.push(kind)
+    s.columns[column].values.push(value)
+}
+
+pub fn Sheet.kind(s: Sheet, row: u64, column: u64) -> u8 {
+    if column < s.columns.len() && row < s.columns[column].kinds.len() { s.columns[column].kinds[row] } else { EMPTY }
+}

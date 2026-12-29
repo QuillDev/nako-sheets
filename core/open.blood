@@ -1,0 +1,9 @@
+namespace sheets.core
+
+/// Reads a workbook, a csv or a tab separated file.
+pub fn open_file(path: str) -> Book needs { std.sys.Fs } fails { std.sys.IoError, BadFile } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer { let _ = try map.close() }
+    let b = map.view_of()
+    if b.len() > 3 && b[0] == 'P' && b[1] == 'K' { read_xlsx(b)? } else { read_csv(b, "Sheet1") }
+}

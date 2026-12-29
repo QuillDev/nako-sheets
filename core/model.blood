@@ -1,0 +1,200 @@
+/// A book with live formulas in it.
+namespace sheets.core
+
+/// `blocked` is the room a result needs when something is in the way. `text` and `steps` are as written at `row`, and it fills the rows from `first` to `last`. A result with many cells covers `tall` by `wide`.
+pub struct Formula { pub sheet: u64, pub column: u64, pub row: u64, pub first: u64, pub last: u64, pub text: str, pub steps: Vec<Node>, tall: u64 = 1, wide: u64 = 1, is_new: bool = true, blocked: Option<Place> = .None }
+
+pub struct Model { pub book: Book = Book {}, pub formulas: Vec<Formula> = [], pub now: f64 = 0.0 }
+
+/// Some cells of one sheet, the last row and column included.
+@derive(Copy)
+pub struct Place { pub sheet: u64, pub top: u64, pub left: u64, pub bottom: u64, pub right: u64 }
+priv fn Place.meets(a: Place, b: Place) -> bool { a.sheet == b.sheet && a.top <= b.bottom && b.top <= a.bottom && a.left <= b.right && b.left <= a.right }
+
+priv fn Formula.covers(f: Formula) -> Place { Place { sheet: f.sheet, top: f.first, left: f.column, bottom: std.num.max(f.last, f.first + f.tall - 1), right: f.column + f.wide - 1 } }
+
+/// Every cell a formula reads over all the rows it fills. `down` picks a single row of the fill.
+priv fn Model.reads(m: Model, f: Formula, down: Option<i64>) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let (low, high) = if down is .Some(d) { (d, d) } else { (f.first.to_i64() - f.row.to_i64(), f.last.to_i64() - f.row.to_i64()) }
+    for n in f.steps {
+        let .Range(a) = n else { continue }
+        let sheet = f.sheet
+        if !a.sheet.is_empty() { for i in 0..m.book.sheets.len() { if upper(m.book.sheets[i].name) == upper(a.sheet) { sheet = i } } }
+        let open = a.bottom == OPEN_END
+        let (top, bottom) = (a.top.to_i64(), a.bottom.to_i64())
+        let (up, under) = (!open && a.fixed & 1 == 0, !open && a.fixed & 4 == 0)
+        let from = std.num.min(top + (if up { low } else { 0 }), bottom + (if under { low } else { 0 }))
+        let to = std.num.max(top + (if up { high } else { 0 }), bottom + (if under { high } else { 0 }))
+        out.push(Place { sheet, top: std.num.max(from, 0).to_u64(), left: a.left, bottom: std.num.max(to, 0).to_u64(), right: a.right })
+    }
+    out
+}
+
+pub fn Model.formula_at(m: Model, sheet: u64, row: u64, column: u64) -> Option<u64> {
+    m.formulas.find_index({ f => f.sheet == sheet && f.column == column && f.first <= row && row <= f.last })
+}
+
+/// What a cell opens with when it is edited.
+pub fn Model.text(m: Model, sheet: u64, row: u64, column: u64) -> str {
+    if m.formula_at(sheet, row, column) is .Some(i) { return moved(m.formulas[i].text, row.to_i64() - m.formulas[i].row.to_i64(), 0) }
+    if sheet >= m.book.sheets.len() { return "" }
+    m.book.shown(m.book.sheets[sheet].cell(row, column))
+}
+
+/// Empties cells and takes their formulas away. A fill cut in two goes on above and below.
+pub fn Model.clear(mut m: Model, at: Place) {
+    let kept: Vec<Formula> = []
+    for f in std.mem.take(mut m.formulas) {
+        if !f.covers().meets(at) { kept.push(f.clone()); continue }
+        if f.tall > 1 || f.wide > 1 {
+            let own = f.covers()
+            m.blank(own)
+            // Its first cell stays unless that is what is being emptied.
+            if !(at.top <= f.first && f.first <= at.bottom && at.left <= f.column && f.column <= at.right) { kept.push(Formula { tall: 1, wide: 1, is_new: true, ..f.clone() }) }
+            continue
+        }
+        if f.first < at.top { kept.push(Formula { last: at.top - 1, ..f.clone() }) }
+        if f.last > at.bottom { kept.push(Formula { first: at.bottom + 1, ..f.clone() }) }
+    }
+    m.formulas = move kept
+    m.blank(at)
+}
+priv fn Model.blank(mut m: Model, at: Place) {
+    if at.sheet >= m.book.sheets.len() { return }
+    for j in at.left..std.num.min(at.right + 1, m.book.sheets[at.sheet].columns.len()) {
+        for i in at.top..std.num.min(at.bottom + 1, m.book.sheets[at.sheet].columns[j].kinds.len()) { m.book.sheets[at.sheet].columns[j].kinds[i] = EMPTY; m.book.sheets[at.sheet].columns[j].values[i] = 0.0 }
+    }
+}
+
+/// Puts what was typed in a cell. A formula that can't be read changes nothing.
+pub fn Model.set(mut m: Model, sheet: u64, row: u64, column: u64, text: str) fails { BadFormula } {
+    let is_formula = text.len() > 1 && text.starts_with("=")
+    let steps: Vec<Node> = if is_formula { parse(text)? } else { [] }
+    m.clear(Place { sheet, top: row, left: column, bottom: row, right: column })
+    if is_formula { m.formulas.push(Formula { sheet, column, row, first: row, last: row, text: text.clone(), steps }) } else { put_text(mut m.book.sheets[sheet], mut m.book.texts, row, column, std.bytes.of_str(text)) }
+}
+
+/// Copies a cell down to `last`, moving the cells its formula reads along with it.
+pub fn Model.fill(mut m: Model, sheet: u64, row: u64, column: u64, last: u64) {
+    if last <= row { return }
+    if m.formula_at(sheet, row, column) is .Some(i) {
+        let f = m.formulas[i].clone()
+        m.clear(Place { sheet, top: row, left: column, bottom: last, right: column })
+        m.formulas.push(Formula { first: row, last, tall: 1, wide: 1, is_new: true, ..f })
+        return
+    }
+    let c = m.book.sheets[sheet].cell(row, column)
+    m.clear(Place { sheet, top: row + 1, left: column, bottom: last, right: column })
+    if c.kind != EMPTY { for i in row + 1..=last { m.book.sheets[sheet].put(i, column, c.kind, c.value) } }
+}
+
+/// Works out the new formulas and every one that reads a changed cell, each after the ones it reads.
+pub fn Model.refresh(mut m: Model, changed: Vec<Place>) {
+    let places = changed.clone()
+    // A result that grows can reach cells other formulas read, so go round until nothing moves.
+    for _ in 0..10u64 {
+        let n = m.formulas.len()
+        let reads = [m.reads(f, .None) for f in m.formulas]
+        let covers = [f.covers() for f in m.formulas]
+        let due = [f.is_new for f in m.formulas]
+        for i in 0..n { for r in reads[i] { for p in places { if r.meets(p) { due[i] = true } } } }
+        for i in 0..n { if m.formulas[i].blocked is .Some(room) { for p in places { if room.meets(p) { due[i] = true } } } }
+        let queue: Vec<u64> = [i for i in 0..n if due[i]]
+        let at: u64 = 0
+        while at < queue.len() {
+            let own = covers[queue[at]]
+            at += 1
+            for i in 0..n { if due[i] { continue }; for r in reads[i] { if r.meets(own) { due[i] = true; queue.push(i); break } } }
+        }
+        if queue.is_empty() { return }
+        places = []
+        let waits: Vec<u64> = Vec.filled(n, 0)
+        let after: Vec<Vec<u64>> = [[] for _ in 0..n]
+        for i in queue { for j in queue { if i == j { continue }; for r in reads[i] { if r.meets(covers[j]) { waits[i] += 1; after[j].push(i); break } } } }
+        let ready: Vec<u64> = [i for i in queue if waits[i] == 0]
+        let k: u64 = 0
+        while k < ready.len() {
+            let i = ready[k]
+            k += 1
+            due[i] = false
+            let (tall, wide) = (m.formulas[i].tall, m.formulas[i].wide)
+            m.work_out(i)
+            if m.formulas[i].tall != tall || m.formulas[i].wide != wide { places.push(m.formulas[i].covers()) }
+            for j in after[i] { waits[j] -= 1; if waits[j] == 0 { ready.push(j) } }
+        }
+        // What is left reads itself in a ring.
+        for i in queue { if due[i] { m.circle(i) } }
+        if places.is_empty() { return }
+    }
+}
+
+priv fn Model.circle(mut m: Model, i: u64) {
+    let (sheet, column, first, last) = (m.formulas[i].sheet, m.formulas[i].column, m.formulas[i].first, m.formulas[i].last)
+    m.formulas[i].is_new = false
+    let c = fault(mut m.book, "#CIRCLE!")
+    for r in first..=last { m.book.sheets[sheet].put(r, column, c.kind, c.value) }
+}
+
+priv fn Model.work_out(mut m: Model, i: u64) {
+    let f = m.formulas[i].clone()
+    if f.sheet >= m.book.sheets.len() { return }
+    // A fill can read its own column above it, going down, or below it, going up.
+    let (reads_up, reads_down) = (false, false)
+    for r in [f.first, f.last] {
+        for p in m.reads(f, .Some(r.to_i64() - f.row.to_i64())) {
+            if p.sheet != f.sheet || f.column < p.left || f.column > p.right { continue }
+            if p.bottom < r { reads_up = true } else if p.top > r { reads_down = true } else { m.circle(i); return }
+        }
+    }
+    if reads_up && reads_down && f.last > f.first { m.circle(i); return }
+    let w = Work { here: f.sheet, now: m.now, is_filling: f.last > f.first }
+    m.formulas[i].is_new = false
+    if f.last > f.first {
+        for k in 0..=f.last - f.first {
+            let r = if reads_down { f.last - k } else { f.first + k }
+            let v = w.run(mut m.book, f.steps, r.to_i64() - f.row.to_i64())
+            let c = full(m.book.at(v, 0, 0))
+            m.book.sheets[f.sheet].put(r, f.column, c.kind, c.value)
+        }
+        return
+    }
+    m.blank(f.covers())
+    m.formulas[i].blocked = .None
+    let v = w.run(mut m.book, f.steps, f.first.to_i64() - f.row.to_i64())
+    let (tall, wide) = size_of(v)
+    for r in 0..tall {
+        for c in 0..wide {
+            if m.book.sheets[f.sheet].kind(f.first + r, f.column + c) != EMPTY {
+                let c = fault(mut m.book, "#SPILL!")
+                m.book.sheets[f.sheet].put(f.first, f.column, c.kind, c.value)
+                m.formulas[i].blocked = .Some(Place { sheet: f.sheet, top: f.first, left: f.column, bottom: f.first + tall - 1, right: f.column + wide - 1 })
+                m.formulas[i].tall = 1
+                m.formulas[i].wide = 1
+                return
+            }
+        }
+    }
+    // Copied first, since the result can still point at the cells being written.
+    let cells: Vec<Cell> = Vec.with_capacity(tall * wide)
+    for r in 0..tall { for c in 0..wide { cells.push(full(m.book.at(v, r, c))) } }
+    for r in 0..tall { for c in 0..wide { let own = cells[r * wide + c]; m.book.sheets[f.sheet].put(f.first + r, f.column + c, own.kind, own.value) } }
+    m.formulas[i].tall = tall
+    m.formulas[i].wide = wide
+}
+/// A formula that finds nothing in a cell shows zero.
+priv fn full(c: Cell) -> Cell { if c.kind == EMPTY { number(0.0) } else { c } }
+
+/// Adds rows of a sheet as csv, from `from` up to `to`.
+pub fn Book.write_csv(b: Book, sheet: u64, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    for i in from..to {
+        for j in 0..b.sheets[sheet].columns.len() {
+            if j > 0 { out.push_byte(',') }
+            let c = b.sheets[sheet].cell(i, j)
+            if c.kind == EMPTY { continue }
+            let s = b.shown(c)
+            if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") { out.push_byte('"'); out.push_str(s.replace("\"", "\"\"")); out.push_byte('"') } else { out.push_str(s) }
+        }
+        out.push_byte('\n')
+    }
+}

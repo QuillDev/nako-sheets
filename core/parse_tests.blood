@@ -1,0 +1,35 @@
+namespace sheets.core
+
+priv fn steps(text: str) -> str fails { BadFormula } {
+    let out: Vec<str> = []
+    for n in parse(text)? {
+        out.push(match n {
+            .Number(x) => "$x", .Text(s) => "'$s'", .Bool(b) => "$b", .Fault(s) => s.clone(), .Missing => "_", .Negate => "neg", .Percent => "%",
+            .Range(a) => "${a.sheet}[${a.top},${a.left}:${a.bottom},${a.right}]", .Binary(op) => "$op", .Call { name, count } => "$name/$count",
+        })
+    }
+    std.text.join(out, " ")
+}
+
+test "a minus binds before a power and powers go left to right, as in Excel" {
+    assert steps("=-2^2")? == steps("(-2)^2")?
+    assert steps("=2^3^2")? == steps("(2^3)^2")?
+    assert steps("=1+2*3")? == steps("1+(2*3)")?
+}
+
+test "ranges take dollars, whole columns, whole rows and quoted sheets" {
+    assert steps("=$$B$$2:a1")? == "[0,0:1,1]"
+    assert steps("=SUM(A:C)")? == "[0,0:4294967295,2] SUM/1"
+    assert steps("=sum(2:3)")? == "[1,0:2,4294967295] SUM/1"
+    assert steps("='Bob''s data'!AA10")? == "Bob's data[9,26:9,26]"
+}
+
+test "skipped arguments keep their place" {
+    assert steps("=IF(A1,,\"a\"\"b\")")? == "[0,0:0,0] _ 'a\"b' IF/3"
+}
+
+test "broken formulas are refused" {
+    for bad in ["=", "=1+", "=SUM(A1", "=A1:B", "=\"a", "=nope", "=1 2"] {
+        assert (try parse(bad)).is_err()
+    }
+}

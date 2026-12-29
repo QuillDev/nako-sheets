@@ -1,0 +1,48 @@
+/// Reads csv and tab separated files.
+namespace sheets.core
+
+/// A tab separates when the first line has one.
+priv fn mark_of(b: [u8]) -> u8 {
+    for c in b { if c == '\t' { return '\t' }; if c == '\n' { break } }
+    ','
+}
+
+pub fn read_csv(b: [u8], name: str) -> Book {
+    let book = Book {}
+    let s = Sheet { name: name.clone() }
+    let mark = mark_of(b)
+    let (i, n, row, column) = (0u64, b.len(), 0u64, 0u64)
+    if n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { i = 3 }
+    let joined = std.bytes.Bytes.new()
+    while i < n {
+        if b[i] == '"' {
+            joined.clear()
+            i += 1
+            while i < n {
+                let from = i
+                while i < n && b[i] != '"' { i += 1 }
+                joined.push_bytes(b[from..i])
+                i += 1
+                if i < n && b[i] == '"' { joined.push_byte('"'); i += 1 } else { break }
+            }
+            i = std.num.min(i, n)
+            // Anything after the closing quote still belongs to the cell.
+            let from = i
+            while i < n && b[i] != mark && b[i] != '\n' && b[i] != '\r' { i += 1 }
+            joined.push_bytes(b[from..i])
+            put_text(mut s, mut book.texts, row, column, joined.view_of())
+        } else {
+            let from = i
+            while i < n && b[i] != mark && b[i] != '\n' && b[i] != '\r' { i += 1 }
+            put_text(mut s, mut book.texts, row, column, b[from..i])
+        }
+        if i >= n { break }
+        if b[i] == mark { column += 1; i += 1; continue }
+        if b[i] == '\r' && i + 1 < n && b[i + 1] == '\n' { i += 1 }
+        i += 1
+        row += 1
+        column = 0
+    }
+    book.sheets.push(move s)
+    book
+}

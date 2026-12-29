@@ -1,0 +1,364 @@
+/// The functions formulas can use.
+namespace sheets.core
+
+priv fn wrong(mut b: Book) -> Value { .One(fault(mut b, "#VALUE!")) }
+
+priv fn from_tally(mut b: Book, t: Tally, what: str) -> Value {
+    if what == "COUNT" { return .One(number(t.count.to_f64())) }
+    if what == "COUNTA" { return .One(number(t.filled.to_f64())) }
+    if t.problem is .Some(c) { return .One(c) }
+    let kind = if t.is_date { DATE } else { NUMBER }
+    .One(match what {
+        "SUM" => finite(mut b, t.sum.all()),
+        "MIN" => Cell { kind, value: t.least },
+        "MAX" => Cell { kind, value: t.most },
+        _ => if t.count == 0 { fault(mut b, "#DIV/0!") } else { number(t.sum.all() / t.count.to_f64()) },
+    })
+}
+
+/// The value `k` places up from the smallest, without sorting everything.
+priv fn ranked_at(mut x: Vec<f64>, k: u64) -> f64 {
+    let (from, to) = (0i64, x.len().to_i64() - 1)
+    while from < to {
+        let middle = x[((from + to) / 2).to_u64()]
+        let (i, j) = (from, to)
+        while i <= j {
+            while x[i.to_u64()] < middle { i += 1 }
+            while x[j.to_u64()] > middle { j -= 1 }
+            if i <= j { let held = x[i.to_u64()]; x[i.to_u64()] = x[j.to_u64()]; x[j.to_u64()] = held; i += 1; j -= 1 }
+        }
+        if k.to_i64() <= j { to = j } else if k.to_i64() >= i { from = i } else { break }
+    }
+    x[k]
+}
+
+/// A whole number argument, or what is assumed without it.
+pub fn Book.whole(mut b: Book, args: Vec<Value>, i: u64, otherwise: i64) -> i64 {
+    if i >= args.len() { return otherwise }
+    let c = b.number_of(b.at(args[i], 0, 0))
+    if c.kind == ERROR || std.f64.max(c.value, -c.value) > 1e15 { otherwise } else { std.f64.floor(c.value).to_i64() }
+}
+
+pub fn Work.call(mut w: Work, mut b: Book, name: str, args: Vec<Value>) -> Value {
+    let n = args.len()
+    let needs: u64 = match name {
+        "PI" | "TODAY" | "NOW" | "NA" | "TRUE" | "FALSE" => 0,
+        "SUMIF" | "COUNTIF" | "AVERAGEIF" | "COUNTIFS" | "LARGE" | "SMALL" | "MATCH" | "XMATCH" | "INDEX" | "FILTER" | "SUBTOTAL" => 2,
+        "SUMIFS" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" | "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "TEXTJOIN" => 3,
+        _ => 1,
+    }
+    if n < needs { return wrong(mut b) }
+    match name {
+        "SUM" | "COUNT" | "COUNTA" | "MIN" | "MAX" | "AVERAGE" => { let t = w.tally(mut b, args); from_tally(mut b, t, name) },
+        "SUBTOTAL" => {
+            let what = match b.whole(args, 0, 0) % 100 { 1 => "AVERAGE", 2 => "COUNT", 3 => "COUNTA", 4 => "MAX", 5 => "MIN", 9 => "SUM", _ => return wrong(mut b) }
+            let t = b.tally(args.slice(1, n))
+            from_tally(mut b, t, what)
+        },
+        "COUNTBLANK" => { let t = w.tally_if(mut b, .None, [args[0].clone()], [Test { kind: TEXT }]); .One(number(t.count.to_f64())) },
+        "SUMIF" | "AVERAGEIF" | "COUNTIF" => {
+            let check = b.test_of(b.at(args[1], 0, 0))
+            if n > 2 { if size_of(args[2]) != size_of(args[0]) { return wrong(mut b) } }
+            let what: Option<Value> = if name == "COUNTIF" { .None } else { .Some((if n > 2 { args[2] } else { args[0] }).clone()) }
+            let t = w.tally_if(mut b, what, [args[0].clone()], [move check])
+            from_tally(mut b, t, if name == "COUNTIF" { "COUNT" } else if name == "SUMIF" { "SUM" } else { "AVERAGE" })
+        },
+        "COUNTIFS" | "SUMIFS" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" => {
+            let skip: u64 = if name == "COUNTIFS" { 0 } else { 1 }
+            if (n - skip) % 2 != 0 { return wrong(mut b) }
+            let (ranges, tests): (Vec<Value>, Vec<Test>) = ([], [])
+            for i in 0..(n - skip) / 2 { ranges.push(args[skip + i * 2].clone()); tests.push(b.test_of(b.at(args[skip + i * 2 + 1], 0, 0))) }
+            if skip == 1 && size_of(args[0]) != size_of(ranges[0]) { return wrong(mut b) }
+            let t = w.tally_if(mut b, if skip == 1 { .Some(args[0].clone()) } else { .None }, ranges, tests)
+            from_tally(mut b, t, match name { "COUNTIFS" => "COUNT", "SUMIFS" => "SUM", "MINIFS" => "MIN", "MAXIFS" => "MAX", _ => "AVERAGE" })
+        },
+        "SUMPRODUCT" => {
+            let first = size_of(args[0])
+            for v in args { if size_of(v) != first { return wrong(mut b) } }
+            let (s, rows) = (Sum {}, first.0)
+            for v in args { rows = std.num.min(rows, b.filled(v)) }
+            for i in 0..rows { for j in 0..first.1 {
+                let own: f64 = 1.0
+                for v in args { let c = b.at(v, i, j); if c.kind == ERROR { return .One(c) }; own *= if c.kind == NUMBER || c.kind == DATE { c.value } else { 0.0 } }
+                s.add(own)
+            } }
+            .One(finite(mut b, s.all()))
+        },
+        "PRODUCT" | "MEDIAN" | "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP" | "VAR" | "VAR.S" | "VAR.P" | "VARP" | "LARGE" | "SMALL" => {
+            let ranked = name == "LARGE" || name == "SMALL"
+            let t = b.tally(if ranked { [args[0].clone()] } else { args.clone() })
+            if t.problem is .Some(c) { return .One(c) }
+            let all: Vec<f64> = []
+            let lists: u64 = if ranked { 1 } else { n }
+            for i in 0..lists { all.append_move(b.numbers(args[i])) }
+            let count = all.len()
+            if name == "PRODUCT" { let own: f64 = if count == 0 { 0.0 } else { 1.0 }; for x in all { own *= x }; return .One(finite(mut b, own)) }
+            if ranked || name == "MEDIAN" {
+                let k = b.whole(args, 1, 0)
+                if count == 0 || (ranked && (k < 1 || k.to_u64() > count)) { return .One(fault(mut b, "#NUM!")) }
+                if name == "MEDIAN" {
+                    let high = ranked_at(mut all, count / 2)
+                    return .One(number(if count % 2 == 1 { high } else { (ranked_at(mut all, count / 2 - 1) + high) / 2.0 }))
+                }
+                return .One(number(ranked_at(mut all, if name == "SMALL" { k.to_u64() - 1 } else { count - k.to_u64() })))
+            }
+            let whole_group = name.ends_with("P")
+            let under = if whole_group { count } else if count > 0 { count - 1 } else { 0 }
+            if under == 0 { return .One(fault(mut b, "#DIV/0!")) }
+            let (middle, s) = (t.sum.all() / count.to_f64(), Sum {})
+            for x in all { s.add((x - middle) * (x - middle)) }
+            let spread = s.all() / under.to_f64()
+            .One(number(if name.starts_with("STDEV") { std.f64.sqrt(spread) } else { spread }))
+        },
+        "AND" | "OR" => {
+            let (every, some, count) = (true, false, 0u64)
+            for v in args { for i in 0..b.filled(v) { for j in 0..size_of(v).1 {
+                let c = b.at(v, i, j)
+                if c.kind == ERROR { return .One(c) }
+                if c.kind == EMPTY || c.kind == TEXT { continue }
+                count += 1
+                if c.value == 0.0 { every = false } else { some = true }
+            } } }
+            if count == 0 { wrong(mut b) } else { .One(truth(if name == "AND" { every } else { some })) }
+        },
+        "CONCAT" | "CONCATENATE" | "TEXTJOIN" => {
+            let joins = name == "TEXTJOIN"
+            let between = if joins { b.shown_plain(b.at(args[0], 0, 0)) } else { "" }
+            let skips = joins && b.at(args[1], 0, 0).value != 0.0
+            let out = std.bytes.Bytes.new()
+            let started = false
+            let skip: u64 = if joins { 2 } else { 0 }
+            for k in skip..n { for i in 0..b.filled(args[k]) { for j in 0..size_of(args[k]).1 {
+                let c = b.at(args[k], i, j)
+                if c.kind == ERROR { return .One(c) }
+                if skips && c.kind == EMPTY { continue }
+                if started { out.push_str(between) }
+                started = true
+                out.push_str(b.shown_plain(c))
+            } } }
+            let id = b.texts.add(out.view_of())
+            .One(Cell { kind: TEXT, value: id.to_f64() })
+        },
+        "ROWS" => .One(number(size_of(args[0]).0.to_f64())),
+        "COLUMNS" => .One(number(size_of(args[0]).1.to_f64())),
+        "MATCH" | "XMATCH" => {
+            let what = b.at(args[0], 0, 0)
+            if what.kind == ERROR { return .One(what) }
+            let mode = b.whole(args, 2, if name == "MATCH" { 1 } else { 0 })
+            let found = if name == "MATCH" && mode > 0 { b.place_sorted(what, args[1]) } else if name == "MATCH" { w.place(mut b, what, args[1], if mode < 0 { 1 } else { 0 }, true) } else { w.place(mut b, what, args[1], if mode == 2 { 0 } else { mode }, mode == 2) }
+            if found is .Some(i) { .One(number((i + 1).to_f64())) } else { .One(fault(mut b, "#N/A")) }
+        },
+        "INDEX" => {
+            let (rows, columns) = size_of(args[0])
+            let (i, j) = (b.whole(args, 1, 0), b.whole(args, 2, if columns == 1 { 1 } else { 0 }))
+            // A single row takes its column from the first number.
+            if n == 2 && rows == 1 && columns > 1 { j = i; i = 1 }
+            if i < 0 || j < 0 { return wrong(mut b) }
+            if i.to_u64() > rows || j.to_u64() > columns { return .One(fault(mut b, "#REF!")) }
+            b.piece(args[0], if i == 0 { 0 } else { i.to_u64() - 1 }, if j == 0 { 0 } else { j.to_u64() - 1 }, if i == 0 { rows } else { 1 }, if j == 0 { columns } else { 1 })
+        },
+        "VLOOKUP" | "HLOOKUP" => {
+            let what = b.at(args[0], 0, 0)
+            if what.kind == ERROR { return .One(what) }
+            let (rows, columns) = size_of(args[1])
+            let down = name == "VLOOKUP"
+            let k = b.whole(args, 2, 0)
+            if k < 1 { return wrong(mut b) }
+            if k.to_u64() > (if down { columns } else { rows }) { return .One(fault(mut b, "#REF!")) }
+            let keys = if down { b.piece(args[1], 0, 0, rows, 1) } else { b.piece(args[1], 0, 0, 1, columns) }
+            let found = if b.whole(args, 3, 1) != 0 { b.place_sorted(what, keys) } else { w.place(mut b, what, keys, 0, true) }
+            if found is .Some(i) { .One(if down { b.at(args[1], i, k.to_u64() - 1) } else { b.at(args[1], k.to_u64() - 1, i) }) } else { .One(fault(mut b, "#N/A")) }
+        },
+        "XLOOKUP" => {
+            let mode = b.whole(args, 4, 0)
+            let (rows, columns) = size_of(args[2])
+            let down = size_of(args[1]).1 == 1
+            let what = b.at(args[0], 0, 0)
+            if what.kind == ERROR { return .One(what) }
+            let found = w.place(mut b, what, args[1], if mode == 2 { 0 } else { mode }, mode == 2)
+            if found is .Some(i) { return if down { b.piece(args[2], i, 0, 1, columns) } else { b.piece(args[2], 0, i, rows, 1) } }
+            if n > 3 { if b.at(args[3], 0, 0).kind != EMPTY { return args[3].clone() } }
+            .One(fault(mut b, "#N/A"))
+        },
+        "UNIQUE" => {
+            let (columns, seen, cells): (u64, Set<str>, Vec<Cell>) = (size_of(args[0]).1, Set.new(), [])
+            for i in 0..b.filled(args[0]) {
+                let key: str = ""
+                for j in 0..columns { let (kind, own) = b.key_of(b.at(args[0], i, j)); key.push("$kind $own,") }
+                if seen.insert(move key) { for j in 0..columns { cells.push(b.at(args[0], i, j)) } }
+            }
+            .Many(Block { rows: cells.len() / columns, columns, cells })
+        },
+        "FILTER" => {
+            let (columns, cells): (u64, Vec<Cell>) = (size_of(args[0]).1, [])
+            if size_of(args[1]).0 != size_of(args[0]).0 { return wrong(mut b) }
+            for i in 0..b.filled(args[0]) {
+                let keep = b.at(args[1], i, 0)
+                if keep.kind == ERROR { return .One(keep) }
+                if keep.kind != TEXT && keep.value != 0.0 { for j in 0..columns { cells.push(b.at(args[0], i, j)) } }
+            }
+            if cells.is_empty() { return if n > 2 { args[2].clone() } else { .One(fault(mut b, "#CALC!")) } }
+            .Many(Block { rows: cells.len() / columns, columns, cells })
+        },
+        "TODAY" => .One(Cell { kind: DATE, value: std.f64.floor(w.now) }),
+        "NOW" => .One(Cell { kind: DATE, value: w.now }),
+        _ => b.each(args, { mut b, c => b.simple(name, c) }),
+    }
+}
+
+priv fn away(x: f64, places: i64, how: u8) -> f64 {
+    let p = std.num.clamp(places, -15, 15)
+    let scale = TENS[(if p < 0 { -p } else { p }).to_u64()]
+    let size = std.f64.max(x, -x)
+    let own = nako_round(if p < 0 { size / scale } else { size * scale })
+    let cut = if how == 0 { std.f64.round(own) } else if how == 1 { std.f64.ceil(own) } else { std.f64.floor(own) }
+    let back = if p < 0 { cut * scale } else { cut / scale }
+    if x < 0.0 { -back } else { back }
+}
+
+/// Functions that take single cells and give one back.
+pub fn Book.simple(mut b: Book, name: str, c: [Cell]) -> Cell {
+    let n = c.len()
+    match name {
+        "TRUE" => return truth(true),
+        "FALSE" => return truth(false),
+        "PI" => return number(std.f64.PI),
+        "NA" => return fault(mut b, "#N/A"),
+        "IFERROR" => return if c[0].kind == ERROR { if n > 1 { c[1] } else { Cell {} } } else { c[0] },
+        "ISERROR" => return truth(c[0].kind == ERROR),
+        "IFNA" | "ISNA" => {
+            let is_it = c[0].kind == ERROR && b.shown(c[0]) == "#N/A"
+            return if name == "ISNA" { truth(is_it) } else if is_it && n > 1 { c[1] } else { c[0] }
+        },
+        "ISBLANK" => return truth(c[0].kind == EMPTY),
+        "ISNUMBER" => return truth(c[0].kind == NUMBER || c[0].kind == DATE),
+        "ISTEXT" => return truth(c[0].kind == TEXT),
+        "IF" => {
+            let check = if c[0].kind == TEXT { fault(mut b, "#VALUE!") } else { c[0] }
+            if check.kind == ERROR { return check }
+            let picked = if check.value != 0.0 { if n > 1 { c[1] } else { truth(true) } } else if n > 2 { c[2] } else { truth(false) }
+            return if picked.kind == EMPTY { number(0.0) } else { picked }
+        },
+        "IFS" => {
+            for i in 0..n / 2 { if c[i * 2].kind == ERROR { return c[i * 2] }; if c[i * 2].kind != TEXT && c[i * 2].value != 0.0 { return c[i * 2 + 1] } }
+            return fault(mut b, "#N/A")
+        },
+        "SWITCH" => {
+            if c[0].kind == ERROR { return c[0] }
+            for i in 0..(n - 1) / 2 { if b.compare(c[0], c[i * 2 + 1]) == 0 { return c[i * 2 + 2] } }
+            return if n % 2 == 0 { c[n - 1] } else { fault(mut b, "#N/A") }
+        },
+        _ => (),
+    }
+    for own in c { if own.kind == ERROR { return own } }
+    match name {
+        "LEN" | "LEFT" | "RIGHT" | "MID" | "UPPER" | "LOWER" | "TRIM" | "FIND" | "SEARCH" | "SUBSTITUTE" | "EXACT" | "REPT" => return b.wording(name, c),
+        "VALUE" | "DATEVALUE" => return b.number_of(c[0]),
+        "NOT" => return truth(b.number_of(c[0]).value == 0.0),
+        _ => (),
+    }
+    let x: Vec<f64> = []
+    for own in c { let v = b.number_of(own); if v.kind == ERROR { return v }; x.push(v.value) }
+    let (first, second) = (x[0], if n > 1 { x[1] } else { 0.0 })
+    if n < 2 && (name is "MOD" | "POWER" | "EDATE" | "EOMONTH") || n < 3 && name == "DATE" { return fault(mut b, "#VALUE!") }
+    match name {
+        "ABS" => number(std.f64.max(first, -first)),
+        "SIGN" => number(if first > 0.0 { 1.0 } else if first < 0.0 { -1.0 } else { 0.0 }),
+        "INT" => number(std.f64.floor(first)),
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
+            if std.f64.max(second, -second) > 300.0 { return fault(mut b, "#NUM!") }
+            number(away(first, second.to_i64(), if name == "ROUND" { 0 } else if name == "ROUNDUP" { 1 } else { 2 }))
+        },
+        "CEILING" | "FLOOR" => {
+            let step = if n > 1 { second } else { 1.0 }
+            if step == 0.0 { return if name == "CEILING" { number(0.0) } else { fault(mut b, "#DIV/0!") } }
+            let parts = nako_round(first / step)
+            number((if name == "CEILING" { std.f64.ceil(parts) } else { std.f64.floor(parts) }) * step)
+        },
+        "MOD" => if second == 0.0 { fault(mut b, "#DIV/0!") } else { number(first - second * std.f64.floor(first / second)) },
+        "SQRT" => if first < 0.0 { fault(mut b, "#NUM!") } else { number(std.f64.sqrt(first)) },
+        "POWER" => b.binary(.Power, number(first), number(second)),
+        "EXP" => finite(mut b, std.f64.exp(first)),
+        "LN" | "LOG" | "LOG10" => {
+            if first <= 0.0 || (n > 1 && second <= 0.0) { return fault(mut b, "#NUM!") }
+            if name == "LN" { number(std.f64.ln(first)) } else if name == "LOG" && n > 1 { finite(mut b, std.f64.ln(first) / std.f64.ln(second)) } else { number(std.f64.log10(first)) }
+        },
+        "DATE" | "YEAR" | "MONTH" | "DAY" | "WEEKDAY" | "EDATE" | "EOMONTH" => {
+            for v in x { if std.f64.max(v, -v) > 3_000_000.0 { return fault(mut b, "#NUM!") } }
+            if name == "DATE" { let day = days_of(x[0].to_i64() + (if x[0] < 1900.0 { 1900 } else { 0 }), x[1].to_i64(), 1) + std.f64.floor(x[2]) - 1.0; return if day < 0.0 { fault(mut b, "#NUM!") } else { Cell { kind: DATE, value: day } } }
+            if first < 0.0 { return fault(mut b, "#NUM!") }
+            let (y, m, d) = date_of(first)
+            match name {
+                "YEAR" => number(y.to_f64()),
+                "MONTH" => number(m.to_f64()),
+                "DAY" => number(d.to_f64()),
+                "WEEKDAY" => {
+                    let day = (std.f64.floor(first).to_i64() + 6) % 7
+                    number((if n > 1 && second == 2.0 { (day + 6) % 7 + 1 } else if n > 1 && second == 3.0 { (day + 6) % 7 } else { day + 1 }).to_f64())
+                },
+                _ => {
+                    let end = days_of(y, m + second.to_i64() + 1, 1) - 1.0
+                    Cell { kind: DATE, value: if name == "EOMONTH" { end } else { std.f64.min(end, days_of(y, m + second.to_i64(), 1) + (d - 1).to_f64()) } }
+                },
+            }
+        },
+        _ => fault(mut b, "#NAME?"),
+    }
+}
+
+/// Where each character starts, and the end.
+priv fn starts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.len() { if s.is_char_boundary(i) { out.push(i) } }
+    out.push(s.len())
+    out
+}
+
+pub fn Book.wording(mut b: Book, name: str, c: [Cell]) -> Cell {
+    let s = b.shown_plain(c[0])
+    let n = c.len()
+    match name {
+        "LEN" => return number((starts(s).len() - 1).to_f64()),
+        "UPPER" => return words(mut b, upper(s)),
+        "LOWER" => { let out: Vec<u8> = [low(x) for x in std.bytes.of_str(s)]; let id = b.texts.add(out); return Cell { kind: TEXT, value: id.to_f64() } },
+        "TRIM" => { let parts = s.split(" ").filter { p => p.len() > 0 }; return words(mut b, std.text.join(parts, " ")) },
+        _ => (),
+    }
+    if name == "LEFT" || name == "RIGHT" || name == "REPT" {
+        let many = if n > 1 { c[1].value } else { 1.0 }
+        if many < 0.0 || many > 32767.0 || (n > 1 && c[1].kind == TEXT) { return fault(mut b, "#VALUE!") }
+        let k = many.to_u64()
+        if name == "REPT" { if k * s.len() > 32767 { return fault(mut b, "#VALUE!") }; let out: str = ""; for _ in 0..k { out.push(s) }; return words(mut b, out) }
+        let at = starts(s)
+        let all = at.len() - 1
+        return if name == "LEFT" { words(mut b, s[0..at[std.num.min(k, all)]].clone()) } else { words(mut b, s[at[all - std.num.min(k, all)]..].clone()) }
+    }
+    if n < 2 { return fault(mut b, "#VALUE!") }
+    let t = b.shown_plain(c[1])
+    if name == "EXACT" { return truth(s == t) }
+    if name == "MID" {
+        if n < 3 || c[1].value < 1.0 || c[2].value < 0.0 || c[1].kind == TEXT || c[2].kind == TEXT { return fault(mut b, "#VALUE!") }
+        let at = starts(s)
+        let all = at.len() - 1
+        let from = std.num.min(std.f64.min(c[1].value, 1e6).to_u64() - 1, all)
+        return words(mut b, s[at[from]..at[std.num.min(from + std.f64.min(c[2].value, 1e6).to_u64(), all)]].clone())
+    }
+    if name == "SUBSTITUTE" {
+        if n < 3 { return fault(mut b, "#VALUE!") }
+        let to = b.shown_plain(c[2])
+        if t.is_empty() { return words(mut b, s) }
+        if n < 4 { return words(mut b, s.replace(t, to)) }
+        let (parts, out) = (s.split(t), "")
+        for i in 0..parts.len() { if i > 0 { out.push(if i.to_f64() == c[3].value { to } else { t }) }; out.push(parts[i]) }
+        return words(mut b, out)
+    }
+    // FIND minds capitals and SEARCH doesn't.
+    let at = starts(t)
+    let first = if n > 2 { c[2].value } else { 1.0 }
+    if first < 1.0 || first > at.len().to_f64() { return fault(mut b, "#VALUE!") }
+    let (inside, what) = if name == "FIND" { (t.clone(), s.clone()) } else { (upper(t), upper(s)) }
+    let found = inside.find_from(what, at[first.to_u64() - 1]) ?? return fault(mut b, "#VALUE!")
+    let place: u64 = 0
+    while at[place] < found { place += 1 }
+    number((place + 1).to_f64())
+}

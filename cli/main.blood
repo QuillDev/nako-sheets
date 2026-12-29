@@ -1,0 +1,26 @@
+/// `sheets FILE` lists what a file holds, and `sheets FILE FORMULA...` works out each formula on its first sheet.
+namespace sheets.cli
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { std.sys.Stdio.eprintln("sheets FILE"); return 2 }
+        let start = std.sys.Clock.now()
+        let book = try { sheets.core.open_file(args[0])? } catch {
+            sheets.core.BadFile { why } => { std.sys.Stdio.eprintln(why); return 1 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't open $path"); return 1 },
+        }
+        for s in book.sheets { std.sys.Stdio.write_out("${s.name}: ${s.rows} rows, ${s.columns.len()} columns\n")? }
+        std.sys.Stdio.eprintln("${book.texts.len()} texts, ${(std.sys.Clock.now() - start) / 1000000} ms")
+        for i in 1..args.len() {
+            let from = std.sys.Clock.now()
+            let steps = try { sheets.core.parse(args[i])? } catch { sheets.core.BadFormula { at, why } => { std.sys.Stdio.eprintln("$why at ${at + 1}"); return 1 } }
+            let w = sheets.core.Work { now: std.sys.Clock.now().to_f64() / 86400e9 + 25569.0 }
+            let v = w.run(mut book, steps)
+            let (rows, columns) = sheets.core.size_of(v)
+            for r in 0..std.num.min(rows, 20) { std.sys.Stdio.write_out("${std.text.join([book.shown(book.at(v, r, c)) for c in 0..columns], "\t")}\n")? }
+            std.sys.Stdio.eprintln("${(std.sys.Clock.now() - from) / 1000000} ms")
+        }
+        0
+    }
+}

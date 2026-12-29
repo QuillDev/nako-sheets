@@ -1,0 +1,105 @@
+namespace sheets.core
+
+priv fn model(csv: str) -> Model { Model { book: read_csv(std.bytes.of_str(csv), "Sheet1") } }
+/// Types in a cell, such as `C2`, and works everything out.
+priv fn Model.type_in(mut m: Model, cell: str, text: str) fails { BadFormula } {
+    let c = corner(cell) ?? fail BadFormula { at: 0, why: "" }
+    let (row, column) = (c.row ?? 0, c.column ?? 0)
+    m.set(0, row, column, text)?
+    m.refresh([Place { sheet: 0, top: row, left: column, bottom: row, right: column }])
+}
+priv fn Model.see(m: Model, cell: str) -> str { let c = corner(cell) ?? Corner { row: .None, column: .None }; m.book.shown(m.book.sheets[0].cell(c.row ?? 0, c.column ?? 0)) }
+priv fn Model.fill_to(mut m: Model, column: u64, row: u64, last: u64) { m.fill(0, row, column, last); m.refresh([Place { sheet: 0, top: row, left: column, bottom: last, right: column }]) }
+priv fn result(csv: str, formula: str) -> str fails { BadFormula } { let m = model(csv); m.type_in("Z1", formula)?; m.see("Z1") }
+
+test "formulas follow the cells they read, through other formulas" {
+    let m = model("1,2\n3,4\n")
+    m.type_in("D1", "=C1*10")?
+    m.type_in("C1", "=SUM(A1:B2)")?
+    assert m.see("D1") == "100"
+    m.type_in("A1", "11")?
+    assert m.see("D1") == "200"
+    m.type_in("C1", "")?
+    assert m.see("D1") == "0"
+}
+
+test "a ring of formulas is an error instead of an endless loop" {
+    let m = model("1\n")
+    m.type_in("B1", "=C1")?
+    m.type_in("C1", "=B1+1")?
+    assert m.see("B1") == "#CIRCLE!" && m.see("C1") == "#CIRCLE!"
+    m.type_in("C1", "5")?
+    assert m.see("B1") == "5"
+}
+
+test "a filled formula moves its cells and keeps the ones with a dollar" {
+    let m = model("2,10\n3\n4\n")
+    m.type_in("C1", "=A1*B$$1")?
+    m.fill_to(2, 0, 2)
+    assert m.see("C3") == "40"
+    assert m.text(0, 2, 2) == "=A3*B$$1"
+    m.type_in("C2", "7")?
+    assert m.see("C2") == "7" && m.see("C3") == "40"
+    m.type_in("B1", "100")?
+    assert m.see("C1") == "200" && m.see("C2") == "7" && m.see("C3") == "400"
+}
+
+test "filled running totals, lookups and counts match working each row out alone" {
+    let csv = "b,1,B\nA,2,a\nb,4,zz\n5,8,5\na,16,b\n"
+    for formula in ["=SUM(B$$1:B1)", "=COUNTIF(A$$1:A$$5,C1)", "=COUNTIF(A$$1:A1,A1)", "=SUMIFS(B$$1:B$$5,A$$1:A$$5,C1)", "=IFERROR(VLOOKUP(C1,A$$1:B$$5,2,FALSE),\"none\")", "=SUM(B1:B2)", "=MAX(B$$1:B1)"] {
+        let filled = model(csv)
+        filled.type_in("D1", formula)?
+        filled.fill_to(3, 0, 4)
+        for r in 0..5u64 {
+            let alone = model(csv)
+            alone.type_in("D${r + 1}", moved(formula, r.to_i64(), 0))?
+            assert filled.see("D${r + 1}") == alone.see("D${r + 1}")
+        }
+    }
+}
+
+test "a fill can go on from the row above" {
+    let m = model("5\n6\n7\n")
+    m.type_in("B1", "=A1")?
+    m.type_in("B2", "=B1+A2")?
+    m.fill_to(1, 1, 2)
+    assert m.see("B3") == "18"
+}
+
+test "a result with many cells covers its neighbours, or says why it can't" {
+    let m = model("x\ny\nx\nz\n")
+    m.type_in("C1", "=UNIQUE(A1:A4)")?
+    assert m.see("C3") == "z"
+    m.type_in("C2", "mine")?
+    assert m.see("C1") == "#SPILL!" && m.see("C2") == "mine"
+    m.type_in("C2", "")?
+    assert m.see("C2") == "y"
+    m.type_in("A4", "y")?
+    assert m.see("C3") == ""
+}
+
+test "functions give what Excel gives" {
+    let csv = "10,apple,2024-01-31\n20,Pear,2024-02-29\n,text,2023-12-25\n30,apple,2024-03-01\n"
+    let cases: Vec<(str, str)> = [
+        ("=SUM(A1:B4)", "60"), ("=AVERAGE(A1:A4)", "20"), ("=COUNT(A1:C4)", "7"), ("=COUNTA(B1:B4)", "4"), ("=COUNTBLANK(A1:A4)", "1"),
+        ("=SUM(B1,5)", "5"), ("=SUM(\"3\",5)", "8"), ("=B1+1", "#VALUE!"), ("=A3+1", "1"), ("=\"5\"+1", "6"),
+        ("=COUNTIF(B:B,\"APPLE\")", "2"), ("=COUNTIF(B:B,\"*p*\")", "3"), ("=SUMIF(B1:B4,\"apple\",A1:A4)", "40"), ("=SUMIFS(A1:A4,A1:A4,\">10\",B1:B4,\"<>apple\")", "20"),
+        ("=COUNTIFS(C1:C4,\">=2024-01-01\",C1:C4,\"<2024-03-01\")", "2"),
+        ("=VLOOKUP(20,A1:B4,2,FALSE)", "Pear"), ("=VLOOKUP(25,A1:B2,2)", "Pear"), ("=INDEX(A1:B4,MATCH(\"pear\",B1:B4,0),1)", "20"), ("=XLOOKUP(\"nope\",B1:B4,A1:A4,\"none\")", "none"), ("=MATCH(\"nope\",B1:B4,0)", "#N/A"),
+        ("=EOMONTH(C1,1)", "2024-02-29"), ("=EDATE(C1,1)", "2024-02-29"), ("=C4-C2", "1"), ("=C1+1", "2024-02-01"), ("=YEAR(C3)&\"-\"&MONTH(C3)", "2023-12"), ("=WEEKDAY(C1)", "4"), ("=DATE(2024,14,1)", "2025-02-01"),
+        ("=ROUND(-2.5,0)", "-3"), ("=ROUND(1234.5,-2)", "1200"), ("=INT(-1.5)", "-2"), ("=MOD(-3,5)", "2"), ("=1/0", "#DIV/0!"), ("=SQRT(-1)", "#NUM!"), ("=0.1+0.2", "0.3"),
+        ("=IF(A1>5,\"big\",\"small\")", "big"), ("=IFERROR(1/0,\"x\")", "x"), ("=IF(1/0,1,2)", "#DIV/0!"), ("=AND(TRUE,1,A1:A4)", "TRUE"), ("=NOT(FALSE)", "TRUE"),
+        ("=LEFT(B1,2)&RIGHT(B1,2)", "aple"), ("=MID(\"héllo\",2,3)", "éll"), ("=LEN(\"héllo\")", "5"), ("=SUBSTITUTE(\"a-b-c\",\"-\",\"+\",2)", "a-b+c"), ("=FIND(\"p\",B1,3)", "3"), ("=SEARCH(\"P\",B1)", "2"), ("=TRIM(\"  a   b \")", "a b"),
+        ("=TEXTJOIN(\"-\",TRUE,A1:A4)", "10-20-30"), ("=SUMPRODUCT(A1:A4,A1:A4)", "1400"), ("=SUM(A1:A4*2)", "120"), ("=MEDIAN(A1:A4)", "20"), ("=LARGE(A1:A4,2)", "20"), ("=STDEV(A1:A4)", "10"),
+        ("=NOSUCH(1)", "#NAME?"), ("=A1=10", "TRUE"), ("=\"a\"<\"B\"", "TRUE"), ("=50%", "0.5"), ("=Other!A1", "#REF!"),
+    ]
+    for (formula, want) in cases { std.test.assert_eq(formula, result(csv, formula)?, want) }
+}
+
+test "codes keep their zeros and long numbers their digits" {
+    let m = model("007,1234567890123456789,1.50,\"a,\"\"b\"\"\"\n")
+    assert m.see("A1") == "007" && m.see("B1") == "1234567890123456789" && m.see("C1") == "1.5" && m.see("D1") == "a,\"b\""
+    let out = std.bytes.Bytes.new()
+    m.book.write_csv(0, 0, 1, mut out)
+    assert out.to_str()? == "007,1234567890123456789,1.5,\"a,\"\"b\"\"\"\n"
+}
