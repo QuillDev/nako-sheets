@@ -97,6 +97,7 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
         if r.find_slot(ui.app.MAIN) is .Some(slot) && move r.take_slot(slot) is .Some(lw) {
             defer r.restore_slot(slot, move lw)
             if s.slide_names(mut lw.session.scene) { lw.session.scene.invalidate() }
+            if s.follow_fields(lw.session.scene) { lw.session.scene.invalidate() }
         }
         for job in move std.mem.replace(mut s.jobs, []) { let _ = jobs.send(move job) }
         while news.try_recv() is .Ok(n) {

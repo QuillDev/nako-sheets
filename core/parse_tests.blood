@@ -33,3 +33,12 @@ test "broken formulas are refused" {
         assert (try parse(bad)).is_err()
     }
 }
+
+priv fn spots(text: str) -> str { std.text.join([text[r.from..r.to].clone() for r in references(text)], "|") }
+
+test "references are found with their sheets, in formulas half typed too" {
+    assert spots("=ROUND(SUM(B2:B13),2)+$$A$$1") == "B2:B13|$$A$$1"
+    assert spots("='My Income'!B14*Data!C:C") == "'My Income'!B14|Data!C:C"
+    assert spots("=SUM(B2,C3+") == "B2|C3"
+    assert spots("=\"A1\"&LOG10(4)") == "" && spots("B2") == ""
+}

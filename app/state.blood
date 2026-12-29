@@ -12,8 +12,12 @@ pub enum Msg {
     Key { key: ui.KeyIn, mods: ui.Mods, at: Point }
     /// Typing over a cell starts a new value.
     Type(str)
-    /// The formula bar changed.
-    Typed(str)
+    /// What is being typed changed, in the bar or in the cell itself.
+    Typed { text: str, in_bar: bool }
+    /// Keeps what was typed and goes right.
+    Next
+    /// Puts the keyboard where the typing goes on.
+    FocusEdit
     Enter
     Cancel
     Open
@@ -51,6 +55,11 @@ pub struct State {
     pub hold: Hold = .None
     /// What is being typed, until Enter.
     pub draft: Option<str> = .None
+    /// Whether it is typed in the bar and not in the cell.
+    pub in_bar: bool = false
+    /// How far each field has slid to show its caret.
+    pub bar_slid: f32 = 0.0
+    pub cell_slid: f32 = 0.0
     /// The formula before the cells being pointed at, and where pointing began.
     pub before: str = ""
     pub from: Slot = Slot {}
@@ -181,6 +190,28 @@ priv fn State.apply(mut s: State) -> bool {
     true
 }
 
+/// Starts typing in the active cell. The field is only there from the next draw.
+priv fn State.begin(mut s: State, move text: str, mut cmds: ui.Cmds<Msg>) {
+    s.note = ""
+    s.head = s.active
+    s.draft = .Some(move text)
+    s.in_bar = false
+    cmds.after(std.time.millis(20), .FocusEdit)
+}
+
+/// The field being typed in. A cell scrolled out of sight leaves only the bar.
+priv fn State.edit_id(s: State) -> ui.Id { if s.in_bar || s.active.row < s.top || s.active.column < s.left { field_id() } else { cell_id() } }
+
+/// Where the active cell is in the grid, unless it is scrolled away.
+pub fn State.cell_spot(s: State, w: f32, h: f32) -> Option<nako.ui.Spot> {
+    if s.active.row < s.top || s.active.column < s.left { return .None }
+    let y = HEAD_H + (s.active.row - s.top).to_f32() * ROW_H
+    let x = SIDE_W
+    for j in s.left..s.active.column { x += s.width(j); if x >= w { return .None } }
+    if y >= h || x >= w { return .None }
+    .Some(nako.ui.spot(x, y, s.width(s.active.column), ROW_H))
+}
+
 pub fn State.slot_at(s: State, at: Point) -> Option<Slot> {
     if at.x < SIDE_W || at.y < HEAD_H { return .None }
     let (x, column) = (SIDE_W, s.left)
@@ -230,10 +261,10 @@ priv fn State.press(mut s: State, at: Point, clicks: u32, extends: bool, mut cmd
         if at.y < HEAD_H && at.x >= SIDE_W {
             if s.slot_at(Point { y: HEAD_H, ..at }) is .Some(to) { let name = sheets.core.column_name(to.column); s.draft = .Some("$typing$name:$name") }
         } else if s.slot_at(at) is .Some(to) { s.before = typing; s.from = to; s.hold = .Pointing; s.point(to) }
-        cmds.focus(field_id())
+        cmds.focus(s.edit_id())
         return
     }
-    if !s.apply() { cmds.focus(field_id()); return }
+    if !s.apply() { cmds.focus(s.edit_id()); return }
     s.note = ""
     if at.y < HEAD_H || at.x < SIDE_W {
         let to = s.slot_at(Point { x: std.f32.max(at.x, SIDE_W), y: std.f32.max(at.y, HEAD_H), ..at }) ?? Slot {}
@@ -247,7 +278,7 @@ priv fn State.press(mut s: State, at: Point, clicks: u32, extends: bool, mut cmd
     s.head = to
     if !extends { s.active = to }
     s.total()
-    if clicks == 2 { s.hold = .None; s.draft = .Some(s.model.text(s.sheet, to.row, to.column)); cmds.focus(field_id()) }
+    if clicks == 2 { s.hold = .None; s.active = to; let text = s.model.text(s.sheet, to.row, to.column); s.begin(move text, mut cmds) }
 }
 
 /// The next edge of the data that way.
@@ -270,6 +301,7 @@ priv fn State.jump(s: State, from: Slot, down: i64, across: i64) -> Slot {
 }
 
 priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmds: ui.Cmds<Msg>) {
+    if !s.apply() { cmds.focus(s.edit_id()); return }
     let quick = mods.ctrl || mods.cmd
     let page = std.num.max(((at.h - HEAD_H) / ROW_H).to_i64() - 1, 1)
     let (down, across): (i64, i64) = match key { .Up => (-1, 0), .Down | .Enter => (1, 0), .Left => (0, -1), .Right | .Tab => (0, 1), .PageUp => (-page, 0), .PageDown => (page, 0), _ => (0, 0) }
@@ -288,7 +320,7 @@ priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmd
         .Home => { let to = Slot { row: if quick { 0 } else { s.active.row }, column: 0 }; s.active = to; s.head = to; s.reveal(to, at); s.total() },
         .End => { let to = Slot { row: if quick { std.num.max(s.rows(), 1) - 1 } else { s.active.row }, column: std.num.max(s.columns(), 1) - 1 }; s.active = to; s.head = to; s.reveal(to, at); s.total() },
         .Delete | .Backspace => { let b = s.block(); s.edit(.Clear(b)) },
-        .F { n } => if n == 2 { s.draft = .Some(s.model.text(s.sheet, s.active.row, s.active.column)); cmds.focus(field_id()) },
+        .F { n } => if n == 2 { let text = s.model.text(s.sheet, s.active.row, s.active.column); s.begin(move text, mut cmds) },
         .Char { ch } => {
             if ch == 'c' { s.take_copy() } else if ch == 'v' { s.wants_paste = true } else if ch == 'd' { let b = s.block(); if b.bottom > b.top { s.edit(.Fill { row: b.top, last: b.bottom, left: b.left, right: b.right }) } } else if ch == 'a' { s.active = Slot {}; s.head = Slot { row: std.num.max(s.rows(), 1) - 1, column: std.num.max(s.columns(), 1) - 1 }; s.total() } else if ch == 'o' { cmds.send(.Open) } else if ch == 's' { cmds.send(.Save) }
         },
@@ -330,7 +362,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 if to != s.head { s.head = to; if s.rows() < MANY { s.total() } else { s.totals = "" } }
             },
         },
-        .Lift => { if s.hold is .Cells { s.total() }; if s.hold is .Pointing { cmds.focus(field_id()) }; s.hold = .None },
+        .Lift => { if s.hold is .Cells { s.total() }; if s.hold is .Pointing { cmds.focus(s.edit_id()) }; s.hold = .None },
         .Wheel { at, dx, dy } => {
             s.part += dy / ROW_H
             let go = std.f32.trunc(s.part)
@@ -338,10 +370,18 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let fit = std.num.max(((at.h - HEAD_H) / ROW_H).to_i64(), 1)
             s.top = std.num.clamp(s.top.to_i64() + go.to_i64(), 0, std.num.max(s.row_room().to_i64() - fit, 0)).to_u64()
             if dx > 0.5 && s.left + 1 < s.column_room() { s.left += 1 } else if dx < -0.5 && s.left > 0 { s.left -= 1 }
+            if s.draft is .Some(_) && !s.in_bar && s.cell_spot(at.w, at.h) is .None { s.in_bar = true; cmds.focus(field_id()) }
         },
         .Key { key, mods, at } => s.key(key, mods, at, mut cmds),
-        .Type(text) => { s.note = ""; s.head = s.active; s.draft = .Some(text.clone()); cmds.focus(field_id()) },
-        .Typed(text) => { s.note = ""; s.head = s.active; s.draft = .Some(text.clone()) },
+        // More can be typed before the field has the keyboard.
+        .Type(text) => { let own: str = if s.draft is .Some(had) { "$had$text" } else { text.clone() }; s.begin(move own, mut cmds) },
+        .Typed { text, in_bar } => { s.note = ""; s.head = s.active; s.draft = .Some(text.clone()); s.in_bar = in_bar },
+        .FocusEdit => if s.draft is .Some(_) { cmds.focus(s.edit_id()) },
+        .Next => if s.apply() {
+            if s.active.column + 1 < s.column_room() { s.active.column += 1 }
+            s.head = s.active
+            cmds.focus(grid_id())
+        },
         .Enter => if s.apply() {
             if s.active.row + 1 < s.row_room() { s.active.row += 1 }
             s.head = s.active

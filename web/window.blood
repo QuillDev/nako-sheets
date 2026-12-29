@@ -51,6 +51,7 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { 
     if p.runner.find_slot(ui.app.MAIN) is .Some(slot) && move p.runner.take_slot(slot) is .Some(lw) {
         defer p.runner.restore_slot(slot, move lw)
         if p.state.slide_names(mut lw.session.scene) { lw.session.scene.invalidate() }
+            if p.state.follow_fields(lw.session.scene) { lw.session.scene.invalidate() }
     }
     for job in move std.mem.replace(mut p.state.jobs, []) { p.todo.push(move job); p.rests = 3; changed = true }
     // Slow work waits until the window has said it is working.

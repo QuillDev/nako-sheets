@@ -25,8 +25,8 @@ pub enum Op { Add, Subtract, Multiply, Divide, Power, Join, Equal, Differs, Less
 
 pub struct BadFormula { pub at: u64, pub why: str }
 
-/// `marks` is where each cell name is written.
-struct Reader { text: str, at: u64 = 0, out: Vec<Node> = [], marks: Vec<(u64, u64)> = [] }
+/// `marks` is where each cell name is written, and `found` each whole reference. `from` is where the current piece starts.
+struct Reader { text: str, at: u64 = 0, out: Vec<Node> = [], marks: Vec<(u64, u64)> = [], from: u64 = 0, found: Vec<Reference> = [] }
 
 priv fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -141,6 +141,7 @@ priv fn Reader.word(mut r: Reader) -> str {
 }
 
 priv fn Reader.primary(mut r: Reader, depth: u64) fails { BadFormula } {
+    r.from = r.at
     let c = r.peek()
     if c == '(' {
         r.at += 1
@@ -225,13 +226,26 @@ priv fn Reader.range(mut r: Reader, sheet: str, word: str) fails { BadFormula } 
     let (up, down) = if a <= b { (one.row_fixed, two.row_fixed) } else { (two.row_fixed, one.row_fixed) }
     let (near, far) = if c <= d { (one.column_fixed, two.column_fixed) } else { (two.column_fixed, one.column_fixed) }
     let fixed: u8 = (if up { 1 } else { 0 }) + (if near { 2 } else { 0 }) + (if down { 4 } else { 0 }) + (if far { 8 } else { 0 })
-    r.out.push(.Range(Area { sheet: sheet.clone(), top: std.num.min(a, b), bottom: std.num.max(a, b), left: std.num.min(c, d), right: std.num.max(c, d), fixed }))
+    let area = Area { sheet: sheet.clone(), top: std.num.min(a, b), bottom: std.num.max(a, b), left: std.num.min(c, d), right: std.num.max(c, d), fixed }
+    r.found.push(Reference { from: r.from, to: r.at, area: area.clone() })
+    r.out.push(.Range(area))
 }
 
 /// Takes a formula with or without its equals sign.
 pub fn parse(text: str) -> Vec<Node> fails { BadFormula } {
     let r = read(text)?
     std.mem.take(mut r.out)
+}
+
+/// Some cells a formula names, and where in its text.
+pub struct Reference { pub from: u64, pub to: u64, pub area: Area }
+
+/// The cells a formula names, up to where it stops making sense, so it works on one half typed.
+pub fn references(text: str) -> Vec<Reference> {
+    if !text.starts_with("=") { return [] }
+    let r = Reader { text: text.clone(), at: 1 }
+    let _ = try r.expression(0, 0)
+    std.mem.take(mut r.found)
 }
 
 priv fn read(text: str) -> Reader fails { BadFormula } {

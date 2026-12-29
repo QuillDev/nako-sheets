@@ -1,7 +1,67 @@
 namespace sheets.app
 
-pub fn grid_id() -> ui.Id { ui.Id.root().child("root").child("grid") }
-pub fn field_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("formula") }
+pub fn grid_id() -> ui.Id { ui.Id.root().child("root").child("cells").child("grid") }
+pub fn field_id() -> ui.Id { ui.Id.root().child("root").child("bar").child("formula").child("typed") }
+pub fn cell_id() -> ui.Id { ui.Id.root().child("root").child("cells").child("place").child("cell").child("typed") }
+
+/// Notes how far the kit has slid each field's text, so the colored words go along. True when that changed.
+pub fn State.follow_fields(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let (bar, cell) = (slid(scene, field_id()), slid(scene, cell_id()))
+    if bar == s.bar_slid && cell == s.cell_slid { return false }
+    s.bar_slid = bar
+    s.cell_slid = cell
+    true
+}
+priv fn slid(scene: ui.Scene<Msg>, id: ui.Id) -> f32 {
+    let .Some(node) = scene.slab.v.decl.find(id) else { return 0.0 }
+    for one in scene.slab.shown.field_slides { if one.node == node { return one.dx } }
+    0.0
+}
+
+/// Each different reference in a formula gets the next of these.
+priv const COLORS: [u32; 7] = [0x60a5fa, 0x4ade80, 0xc084fc, 0xfb923c, 0xf472b6, 0x2dd4bf, 0xfacc15]
+
+/// The references in a formula with their colors. The same cells keep the same color.
+priv fn colored(text: str) -> Vec<(sheets.core.Reference, u32)> {
+    let (out, seen): (Vec<(sheets.core.Reference, u32)>, Vec<str>) = ([], [])
+    for one in sheets.core.references(text) {
+        let a = one.area
+        let name = "${sheets.core.upper(a.sheet)}!${a.top},${a.left},${a.bottom},${a.right}"
+        let i = seen.find_index({ x => x == name }) ?? seen.len()
+        if i == seen.len() { seen.push(move name) }
+        out.push((one.clone(), COLORS[i % 7]))
+    }
+    out
+}
+
+/// A field that shows the cells a formula names in color. The kit draws a field in one color, so the words are painted under it and its own are clear.
+priv fn formula_field(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: f32, size: f32, look: ui.Style, slid: f32, in_bar: bool) {
+    let font = ui.Font.sized(size, 0)
+    v.stack(key, ui.Box { w, h: .Fixed(h), style: v.style(ui.Style { clip_children: true, ..look }) }) { mut v =>
+        let parts = colored(text)
+        if !parts.is_empty() {
+            let (x, at, line) = (8.0 + slid, 0u64, size * 1.5)
+            let runs: Vec<(u64, u64, Option<ui.Color>)> = []
+            for (one, color) in parts {
+                if one.from > at { runs.push((at, one.from, ink(nako.ui.INK))) }
+                runs.push((one.from, one.to, .Some(ui.Color.from_rgb(color, 1.0))))
+                at = one.to
+            }
+            if at < text.len() { runs.push((at, text.len(), ink(nako.ui.INK))) }
+            for (from, to, color) in runs {
+                let left = x + v.measure_text(text[0..from].clone(), font)
+                let wide = v.measure_text(text[from..to].clone(), font) + 8.0
+                let _ = v.paint_text(text[from..to].clone(), ui.PaintText { at: ui.Rect.new(left, (h - line) / 2.0, wide, line), color: color ?? ui.Color.clear(), font })
+            }
+        }
+        // The kit writes an empty field's label in it, which would read as what the cell holds.
+        let own = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), color: if text.is_empty() || !parts.is_empty() { .Some(ui.Color.clear()) } else { ink(nako.ui.INK) }, caret_ink: ink(nako.ui.INK), pad: ui.Insets.xy(8.0, 0.0), font })
+        v.field("typed", if in_bar { "Formula" } else { "Cell" }, text, ui.FieldSpec { h: .Fixed(h), style: own }, { move own => Msg.Typed { text: move own, in_bar } })
+        v.on_key(.Enter, ui.Mods {}, .Enter)
+        v.on_key(.Tab, ui.Mods {}, .Next)
+        v.on_key(.Escape, ui.Mods {}, .Cancel)
+    }
+}
 
 /// Moves the sheet names as far as the wheel asked. True when they moved.
 pub fn State.slide_names(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
@@ -53,6 +113,22 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
         let at = g.spot(nako.ui.Offset {}, i - s.top + 1, j - s.left + 1)
         if i == s.active.row && j == s.active.column { p.outline(at, nako.ui.ACCENT, 2.0) } else { p.shade(at, nako.ui.INK, 0.12) }
     } }
+    // The cells a formula names, while it is typed.
+    if s.draft is .Some(text) {
+        for (one, color) in colored(text) {
+            let a = one.area
+            if !a.sheet.is_empty() && sheets.core.upper(a.sheet) != sheets.core.upper(s.model.book.sheets[s.sheet].name) { continue }
+            if a.bottom < s.top || a.top >= last || a.right < s.left || a.left >= end { continue }
+            // An edge out of sight goes a little past the view, which cuts it off.
+            let first = g.spot(nako.ui.Offset {}, std.num.max(a.top, s.top) - s.top + 1, std.num.max(a.left, s.left) - s.left + 1)
+            let far = g.spot(nako.ui.Offset {}, std.num.min(a.bottom, last - 1) - s.top + 1, std.num.min(a.right, end - 1) - s.left + 1)
+            let x = first.x - (if a.left < s.left { 4.0 } else { 0.0 })
+            let y = first.y - (if a.top < s.top { 4.0 } else { 0.0 })
+            let at = nako.ui.spot(x, y, far.x + far.w + (if a.right >= end { 4.0 } else { 0.0 }) - x, far.y + far.h + (if a.bottom >= last { 4.0 } else { 0.0 }) - y)
+            p.shade(at, color, 0.12)
+            p.outline(at, color, 2.0)
+        }
+    }
     let tall = h - HEAD_H
     let long = std.f32.max(32.0, tall * std.f32.min(1.0, tall / ROW_H / s.row_room().to_f32()))
     let y = HEAD_H + (tall - long) * std.f32.min(1.0, (s.top.to_f64() / (s.row_room() - 1).to_f64()).to_f32())
@@ -103,17 +179,23 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             button(mut v, "fill", "Fill down", false, .Fill)
             v.text_box("cell", slot_name(s.active), .Fixed(84.0), .Fixed(20.0), v.style(ui.Style { color: ink(nako.ui.GREY), font: ui.Font.aligned(13.0, 0, .Right) }))
             let text = if s.draft is .Some(own) { own.clone() } else if s.is_busy { "" } else { s.model.text(s.sheet, s.active.row, s.active.column) }
-            // The kit writes an empty field's label in it, which would read as what the cell holds.
-            let look = v.style(ui.Style { bg: ink(nako.ui.FILL), hover_bg: ink(nako.ui.FILL), color: if text.is_empty() { .Some(ui.Color.clear()) } else { ink(nako.ui.INK) }, caret_ink: ink(nako.ui.INK), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: ui.Font.sized(14.0, 0) })
-            v.field("formula", "Formula", text, ui.FieldSpec { h: .Fixed(30.0), style: look }, { move own => Msg.Typed(move own) })
-            v.on_key(.Enter, ui.Mods {}, .Enter)
-            v.on_key(.Escape, ui.Mods {}, .Cancel)
+            formula_field(mut v, "formula", text, .Fill, 30.0, 14.0, ui.Style { bg: ink(nako.ui.FILL), radius: 8.0 }, s.bar_slid, true)
         }
         let tall = std.f32.max(h - 48.0 - 40.0, 60.0)
-        v.stack("grid", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
-            if s.is_busy { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, text: str) -> Msg => Msg.Typed(text.clone()) }) }
+        v.stack("cells", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
+            v.stack("grid", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
+                if s.is_busy { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, text: str) -> Msg => Msg.Typed { text: text.clone(), in_bar: true } }) }
+            }
+            v.on_input { move e => input(e) }
+            if s.is_busy { return }
+            let .Some(text) = s.draft else { return }
+            let .Some(at) = s.cell_spot(w, tall) else { return }
+            let need = v.measure_text(text, ui.Font.sized(13.0, 0)) + 24.0
+            let wide = std.f32.max(at.w, std.f32.min(need, w - at.x - BAR_W))
+            v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                formula_field(mut v, "cell", text, .Fixed(wide), ROW_H, 13.0, ui.Style { bg: ink(nako.ui.PAPER), border: ink(nako.ui.ACCENT), border_w: 2.0 }, s.cell_slid, false)
+            }
         }
-        v.on_input { move e => input(e) }
         v.row("foot", ui.Box { h: .Fixed(40.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             nako.ui.strip(mut v, "sheets", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 4.0 }) { mut v =>
                 if s.model.book.sheets.len() > 1 { for i in 0..s.model.book.sheets.len() { button(mut v, "sheet $i", s.model.book.sheets[i].name, i == s.sheet, .Sheet(i)) } }
