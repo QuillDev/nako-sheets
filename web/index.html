@@ -4,11 +4,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>nako sheets</title>
 <style>
-  body { margin: 0; background: #0a0a0a; color: white; font: 14px system-ui, sans-serif; }
+  body { margin: 0; background: #fff; color: black; font: 14px system-ui, sans-serif; }
+  .dark body { background: #0a0a0a; color: white; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
   textarea { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
   p { margin: 24px; }
 </style>
+<script>
+  // Before anything shows, so a dark page doesn't open with a white flash.
+  try { document.documentElement.classList.toggle('dark', localStorage.getItem('theme') === 'dark') } catch {}
+</script>
 <canvas></canvas>
 <textarea tabindex="-1" inputmode="none" aria-label="Keyboard input" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
 <input type="file" accept=".xlsx,.xlsm,.csv,.tsv,.txt" hidden>
@@ -61,6 +66,10 @@
       imports: {
         sheets_pick: () => picker.click(),
         sheets_piece: (p, n) => { pieces.push(new Blob([memory(p, n)])) },
+        sheets_theme(dark) {
+          document.documentElement.classList.toggle('dark', !!dark)
+          try { localStorage.setItem('theme', dark ? 'dark' : 'light') } catch {}
+        },
         sheets_tell: (p, n) => { said = new TextDecoder().decode(memory(p, n)) },
         sheets_saved(p, n) {
           const link = document.createElement('a')
@@ -72,7 +81,7 @@
         },
       },
     })
-    id = page.wasm.native_open(innerWidth, innerHeight)
+    id = page.wasm.native_open(innerWidth, innerHeight, document.documentElement.classList.contains('dark') ? 1 : 0)
     if (!id) throw Error('the window could not open')
     page.run(() => page.wasm.native_turn(id, innerWidth, innerHeight, today(), document.hidden ? 900 : 40))
   } catch (error) { onError(error) }

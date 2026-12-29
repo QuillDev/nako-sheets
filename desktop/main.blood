@@ -73,22 +73,26 @@ priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sh
     }
 }
 
-priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>) -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Clock } {
+priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>) -> u8 needs { ui.WindowHost, nako.native.Files, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, sheets.app.Msg>()
     defer r.close()
     r.set_idle_wait_ms(30)
     let s = sheets.app.State { text: nako.native.text_sizes() }
+    let folder = std.path.join(nako.native.config_root(), "nako-sheets")
+    s.is_dark = (try std.sys.Fs.read_text(std.path.join(folder, "theme"))).ok() == Option<str>.Some("dark")
+    let was_dark = s.is_dark
     let args = std.os.args()
     if !args.is_empty() { s.is_busy = true; s.jobs.push(.Open(args[0].clone())) }
     loop {
         s.model.now = today()
         let going = r.next(mut s,
-            { s, mut sh => sh.window_with(ui.app.MAIN, if s.path.is_empty() { "nako sheets" } else { s.path }, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1200.0, h: 800.0 }, min: .Some(ui.app.Size { w: 640.0, h: 360.0 }) } }) },
+            { s, mut sh => sh.window_with(ui.app.MAIN, if s.path.is_empty() { "nako sheets" } else { s.path }, ui.app.WindowSpec { theme: if s.is_dark { .Dark } else { .Light }, kind: .Standard { initial_size: ui.app.Size { w: 1200.0, h: 800.0 }, min: .Some(ui.app.Size { w: 640.0, h: 360.0 }) } }) },
             { _id, s, mut v => sheets.app.draw(s, mut v) },
             { _id, mut s, move msg, mut c => s.on(msg, mut c) })
         if !going { return 0 }
         if !r.is_open(ui.app.MAIN) { return 2 }
         let changed = false
+        if s.is_dark != was_dark { was_dark = s.is_dark; let _ = nako.native.write_private(folder, "theme", if was_dark { "dark" } else { "light" }) }
         let _ = r.with_window(ui.app.MAIN) { mut sh =>
             if s.copies is .Some(text) { let _ = sh.clipboard_write(text); s.copies = .None }
             if s.wants_paste { s.wants_paste = false; changed = true; if sh.clipboard_read() is .Some(text) { s.paste(text) } }
@@ -110,7 +114,7 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
     }
 }
 
-priv fn start() -> u8 needs { ui.WindowHost, nako.native.Mobile, nako.native.Dialogs, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn start() -> u8 needs { ui.WindowHost, nako.native.Files, nako.native.Mobile, nako.native.Dialogs, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let jobs: std.sync.Channel<sheets.app.Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let news: std.sync.Channel<sheets.app.News> = std.sync.Channel.unbounded()

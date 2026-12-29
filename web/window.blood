@@ -9,6 +9,8 @@ extern service Browser {
     fn saved(name: [u8]) = "sheets_saved";
     /// Answers a call that returns more than a number, as json.
     fn tell(json: [u8]) = "sheets_tell";
+    /// Remembers the theme for next time.
+    fn theme(is_dark: u32) = "sheets_theme";
 }
 
 /// `Csv` reads from the top, and `Parts` puts together what the helpers read.
@@ -16,16 +18,16 @@ priv enum Load { None, New, Csv(sheets.core.CsvReader), Parts(sheets.core.Join) 
 priv struct Working { model: sheets.core.Model, refresh: sheets.core.Refresh, note: str }
 priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0 }
 
-priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None, working: Option<Working> = .None, files: Vec<sheets.core.Packed> = [] }
+priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, was_dark: bool, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None, working: Option<Working> = .None, files: Vec<sheets.core.Packed> = [] }
 
 priv const ROWS: u64 = 100_000
 priv const STEP: u64 = 512
 
 @export("native_open")
-pub fn open(w: f32, h: f32) -> u64 {
+pub fn open(w: f32, h: f32, dark: u32) -> u64 {
     provide { nako.native.Window } {
         let runner = ui.app.Runner.open<ui.app.Main, sheets.app.Msg>()
-        std.hot.box_new(Page { runner: move runner, state: sheets.app.State { text: nako.native.text_sizes() }, w, h })
+        std.hot.box_new(Page { runner: move runner, state: sheets.app.State { text: nako.native.text_sizes(), is_dark: dark != 0 }, w, h, was_dark: dark != 0 })
     }
 }
 
@@ -39,10 +41,11 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { 
     if p.w != w || p.h != h { p.w = w; p.h = h; p.runner.invalidate_all() }
     if !p.state.is_busy { p.state.model.now = now }
     let going = p.runner.next(mut p.state,
-        { _s, mut sh => sh.window(ui.app.MAIN, "nako sheets", w, h) },
+        { s, mut sh => sh.window_with(ui.app.MAIN, "nako sheets", ui.app.WindowSpec { theme: if s.is_dark { .Dark } else { .Light }, ..ui.app.WindowSpec.standard(w, h) }) },
         { _, s, mut v => sheets.app.draw(s, mut v) },
         { _, mut s, move msg, mut c => s.on(msg, mut c) })
     if !going { return 0 }
+    if p.state.is_dark != p.was_dark { p.was_dark = p.state.is_dark; Browser.theme(if p.was_dark { 1 } else { 0 }) }
     let changed = false
     let _ = p.runner.with_window(ui.app.MAIN) { mut sh =>
         if p.state.copies is .Some(text) { let _ = sh.clipboard_write(text); p.state.copies = .None }

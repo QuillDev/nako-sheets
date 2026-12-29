@@ -30,6 +30,8 @@ pub enum Msg {
     /// Slides the sheet names sideways.
     Slide(f32)
     Focus
+    /// Switches between light and dark.
+    Theme
 }
 
 pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last: u64, left: u64, right: u64 }, Clear(sheets.core.Place), Paste { at: sheets.core.Place, rows: Vec<Vec<str>>, from: Option<Slot> } }
@@ -57,6 +59,7 @@ pub struct Pointed { pub at: u64, pub end: u64, pub from: Slot, pub sheet: u64, 
 pub struct State {
     pub model: sheets.core.Model = sheets.core.Model { book: sheets.core.Book { sheets: [sheets.core.Sheet {}] } }
     pub path: str = ""
+    pub is_dark: bool = false
     pub sheet: u64 = 0
     /// The first row and column showing.
     pub top: u64 = 0
@@ -548,6 +551,7 @@ pub fn State.paste(mut s: State, text: str) {
 priv fn State.start_hints(mut s: State) { s.is_hinting = true; s.hint = 0; s.has_stepped = false }
 
 pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Theme { s.is_dark = !s.is_dark; cmds.focus(if s.draft is .Some(_) { s.edit_id() } else { grid_id() }); return }
     // The book is away while something slow is done to it.
     if s.is_busy { return }
     match msg {
@@ -620,6 +624,7 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         // A formula goes on while another sheet shows.
         .Sheet(i) => if s.draft is .Some(_) && s.field.value.starts_with("=") { s.is_hinting = false; s.look_at(i); cmds.focus(s.edit_id()) } else if s.apply() && !s.is_busy { s.show_sheet(i) },
         .Focus => cmds.focus(grid_id()),
+        .Theme => (),
     }
     s.settle()
 }

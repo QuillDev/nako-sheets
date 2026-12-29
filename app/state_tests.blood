@@ -153,3 +153,15 @@ test "the sheet a formula is on can be named" {
     s.tell(.Enter)
     assert s.model.text(0, 0, 4) == "=SUM('One'!A1:A3)" && s.see(0, 4) == "12"
 }
+
+test "it starts light, and switching keeps what is being typed" {
+    let s = state()
+    assert !s.is_dark
+    s.click(4.0, 0.0)
+    s.tell(.Type("=A1"))
+    s.tell(.Theme)
+    assert s.is_dark && s.field.value == "=A1" && s.draft is .Some(_)
+    s.is_busy = true
+    s.tell(.Theme)
+    assert !s.is_dark
+}
