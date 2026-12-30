@@ -1,0 +1,150 @@
+/// The bar that finds text on a sheet or in the whole book, and goes to it.
+namespace sheets.app
+
+/// Where to go once it is found. `Near` is the first hit from where the search began.
+@derive(Copy, Eq)
+priv enum Want { Nothing, Near, Next, Back }
+
+/// `from` is the cell a search begins at, and `went` the last one it went to. `top` is the first result showing in the list.
+pub struct Finder { pub is_open: bool = false, pub is_all: bool = false, pub field: ui.TextField = ui.TextField {}, pub find: sheets.core.Find = sheets.core.Find {}, pub top: f32 = 0.0, sheet: u64 = 0, is_stale: bool = false, want: Want = .Nothing, from: u64 = 0, went: Option<u64> = .None }
+
+pub const FIND_H: f32 = 44.0
+pub const FOUND_H: f32 = 30.0
+pub fn find_id() -> ui.Id { ui.Id.root().child("root").child("find").child("entry").child("typed") }
+
+priv fn State.key_now(s: State) -> u64 { sheets.core.spot_key(s.sheet, s.active.row, s.active.column) }
+/// How many results fit in the list.
+pub fn State.found_room(s: State) -> f32 { std.f32.max(s.seen.h - 10.0, FOUND_H) / FOUND_H }
+/// The result the active cell is.
+pub fn State.found_now(s: State) -> Option<u64> { s.finder.find.place(s.key_now()) }
+
+fn State.open_find(mut s: State, is_all: bool) {
+    if !s.finder.is_open { s.finder.from = s.key_now() }
+    if !s.finder.is_open || s.finder.is_all != is_all { s.finder.is_stale = true }
+    s.finder.is_open = true
+    s.finder.is_all = is_all
+    s.finder.want = .Nothing
+    s.finder.field.select_all()
+}
+
+fn State.type_find(mut s: State) {
+    // Another cell picked since is where it begins now.
+    if s.finder.went != Option<u64>.Some(s.key_now()) { s.finder.from = s.key_now() }
+    s.finder.is_stale = true
+    s.finder.want = if s.finder.is_all { .Nothing } else { .Near }
+}
+
+fn State.find_next(mut s: State, is_back: bool) { s.finder.want = if is_back { .Back } else { .Next }; if !s.must_restart() { s.arrive() } }
+
+priv fn State.must_restart(s: State) -> bool { s.finder.is_stale || (!s.finder.is_all && s.finder.sheet != s.sheet) }
+
+/// Whether there is still something to look through. It waits for formulas to be worked out.
+pub fn State.is_finding(s: State) -> bool { s.finder.is_open && !s.is_busy && s.calc is .None && (s.must_restart() || !s.finder.find.is_done) }
+
+/// Looks a little further. False once done.
+pub fn State.seek(mut s: State) -> bool {
+    if !s.is_finding() { return false }
+    if s.must_restart() {
+        s.finder.is_stale = false
+        s.finder.sheet = s.sheet
+        s.finder.top = 0.0
+        s.finder.find = s.model.book.find(s.finder.field.value, if s.finder.is_all { .None } else { .Some(s.sheet) })
+    }
+    let _ = s.finder.find.step(s.model.book, 20_000)
+    s.arrive()
+    s.is_finding()
+}
+
+/// Goes where was asked, if that is found yet.
+priv fn State.arrive(mut s: State) {
+    let (n, is_done, now) = (s.finder.find.hits.len(), s.finder.find.is_done, s.key_now())
+    if s.finder.want is .Nothing { return }
+    if n == 0 { if is_done { s.finder.want = .Nothing }; return }
+    let to: u64 = match s.finder.want {
+        .Near => s.finder.find.before(s.finder.from),
+        // From somewhere else, the whole book is gone through from its start.
+        .Next => if s.finder.is_all && s.found_now() is .None { 0 } else { s.finder.find.before(now + 1) },
+        _ => { if !s.finder.find.is_past(now) { return }; let i = s.finder.find.before(now); if i > 0 { i - 1 } else if is_done { n - 1 } else { return } },
+    }
+    if to >= n { if !is_done { return }; to = 0 }
+    s.go_to_found(to)
+}
+
+/// Goes to a result and shows it in the middle when it was out of sight.
+fn State.go_to_found(mut s: State, i: u64) {
+    if i >= s.finder.find.hits.len() { return }
+    let key = s.finder.find.hits[i]
+    let (sheet, row, column) = sheets.core.found_at(key)
+    s.finder.want = .Nothing
+    s.finder.went = .Some(key)
+    if sheet >= s.model.book.sheets.len() { return }
+    if sheet != s.sheet { s.show_sheet(sheet) }
+    let (to, seen) = (Slot { row, column }, s.seen)
+    s.active = to
+    s.head = to
+    let (y, tall) = (row.to_f64() * ROW_H.to_f64(), std.f32.max(seen.h - HEAD_H - BAR_W, ROW_H).to_f64())
+    if y < s.down() || y + ROW_H.to_f64() > s.down() + tall { s.go_down(y - tall / 2.0, seen.h) }
+    s.reveal(to, seen)
+    s.total()
+    s.settle()
+    let (at, room) = (i.to_f32(), s.found_room())
+    if at < s.finder.top { s.finder.top = at } else if at + 1.0 > s.finder.top + room { s.finder.top = at + 1.0 - std.f32.floor(room) }
+}
+
+fn State.roll_found(mut s: State, by: f32) { s.finder.top = std.f32.max(0.0, std.f32.min(s.finder.top + by / FOUND_H, s.finder.find.hits.len().to_f32() - std.f32.floor(s.found_room()))) }
+
+priv fn State.found_note(s: State) -> str {
+    let n = s.finder.find.hits.len()
+    if s.finder.field.value.is_empty() { return "" }
+    let is_done = s.finder.find.is_done && !s.must_restart()
+    if n == 0 { return if is_done { "No matches" } else { "Searching" } }
+    let all = "${nako.ui.digits(n.to_f64(), 0, true)}${if !is_done || n >= sheets.core.MOST_FOUND { "+" } else { "" }}"
+    if s.found_now() is .Some(i) { "${nako.ui.digits((i + 1).to_f64(), 0, true)} of $all" } else if n == 1 && is_done { "1 match" } else { "$all matches" }
+}
+
+fn find_bar(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme()
+    v.row("find", ui.Box { h: .Fixed(FIND_H), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        let look = ui.Style { bg: ink(t, nako.ui.FILL), radius: 8.0, color: ink(t, nako.ui.INK), font: ui.Font.sized(14.0, 0), pad: ui.Insets.xy(10.0, 0.0) }
+        nako.ui.entry(mut v, "entry", "Find", "Find", s.finder.field, nako.ui.EntryLook { h: 30.0, look, hint: ink(t, nako.ui.GREY) }, { move change => Msg.FindTyped(move change) }, .Fixed(300.0))
+        v.on_key(.Enter, ui.Mods {}, .FindNext(false))
+        v.on_key(.Enter, ui.Mods { shift: true }, .FindNext(true))
+        v.on_key(.Escape, ui.Mods {}, .FindClose)
+        let has = !s.finder.find.hits.is_empty()
+        step_button(mut v, t, "back", "Previous match", "m18 15-6-6-6 6", has, .FindNext(true))
+        step_button(mut v, t, "next", "Next match", "m6 9 6 6 6-6", has, .FindNext(false))
+        if s.model.book.sheets.len() > 1 || s.finder.is_all {
+            button(mut v, t, "one", "This sheet", !s.finder.is_all, .Find(false))
+            button(mut v, t, "all", "All sheets", s.finder.is_all, .Find(true))
+        }
+        v.text_box("note", s.found_note(), .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(t, nako.ui.GREY), font: ui.Font.sized(13.0, 0) }))
+        step_button(mut v, t, "close", "Close", "M18 6 6 18M6 6l12 12", true, .FindClose)
+    }
+}
+
+/// How much of the window the list of results takes.
+pub fn State.found_width(s: State, w: f32) -> f32 { if s.finder.is_open && s.finder.is_all && !s.is_busy { std.f32.min(360.0, w * 0.45) } else { 0.0 } }
+
+/// Every result in the book, at the right of the cells. Only the ones that show are drawn.
+fn found_list(s: State, mut v: ui.View<Msg>, x: f32, w: f32, h: f32) {
+    let (t, now, hits) = (s.theme(), s.found_now(), s.finder.find.hits.len())
+    let short = nako.ui.Paper<Msg> { text: s.text.clone() }
+    v.row("found", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets.all(5.0), style: v.style(ui.Style { bg: ink(t, nako.ui.PAPER), border: ink(t, nako.ui.LINE), border_w: 1.0, clip_children: true }) }) { mut v =>
+            let first = s.finder.top.to_u64()
+            for i in first..std.num.min(first + s.found_room().to_u64(), hits) {
+                let (sheet, row, column) = sheets.core.found_at(s.finder.find.hits[i])
+                if sheet >= s.model.book.sheets.len() { continue }
+                let look = ui.Style { bg: if now == Option<u64>.Some(i) { ink(t, nako.ui.FILL) } else { .Some(ui.Color.clear()) }, hover_bg: ink(t, nako.ui.HOVER), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }
+                let place = short.short("${s.model.book.sheets[sheet].name} ${slot_name(Slot { row, column })}", 12.0, 0, w * 0.45)
+                let own = s.model.book.face(sheet, row, column).whole()
+                let text = short.short(own[0..own.floor_char_boundary(std.num.min(own.len(), 200))].clone().replace("\n", " "), 13.0, 0, w - 40.0 - s.text.width(place, 0, 12.0))
+                nako.ui.press(mut v, "found ${i - first}", "$text, $place", ui.Box { w: .Fixed(w - 10.0), h: .Fixed(FOUND_H), align: .Center, gap: 10.0 }, look, true, .FindGo(i)) { mut v =>
+                    v.text_box("text", text, .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(t, nako.ui.INK), font: ui.Font.sized(13.0, 0) }))
+                    v.text("place", place, v.style(ui.Style { color: ink(t, nako.ui.GREY), font: ui.Font.sized(12.0, 0) }))
+                }
+            }
+        }
+        v.on_input { move e => if e.kind is .Wheel { dy, .. } { .Send(.FindRoll(dy)) } else { .Pass } }
+    }
+}

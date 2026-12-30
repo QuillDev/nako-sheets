@@ -154,7 +154,12 @@ priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheet
             let end = ui.WindowHost.now_ns() + 12_000_000
             while s.step(512) && ui.WindowHost.now_ns() < end {}
         }
-        r.set_idle_wait_ms(if s.calc is .Some(_) || s.is_gliding() { 1 } else { 30 })
+        if s.is_finding() {
+            changed = true
+            let end = ui.WindowHost.now_ns() + 12_000_000
+            while s.seek() && ui.WindowHost.now_ns() < end {}
+        }
+        r.set_idle_wait_ms(if s.calc is .Some(_) || s.is_finding() || s.is_gliding() { 1 } else { 30 })
         if changed { r.invalidate_all() }
     }
 }

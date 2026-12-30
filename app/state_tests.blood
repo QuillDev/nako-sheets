@@ -312,3 +312,57 @@ test "a wheel click glides by the point to where it was going, and clicks land o
     s.tell(.Type("x"))
     assert s.part_x == 0.0 && s.left == 1
 }
+
+priv fn State.look_for(mut s: State, text: str, is_all: bool) {
+    s.tell(.Find(is_all))
+    s.finder.field.select_all()
+    s.tell(.FindTyped(ui.FieldChange { operation: .Type, selection: s.finder.field.selection, text: text.clone() }))
+    while s.seek() {}
+}
+priv fn State.found(s: State) -> Vec<str> { [{ let (sheet, row, column) = sheets.core.found_at(key); "$sheet ${slot_name(Slot { row, column })}" } for key in s.finder.find.hits] }
+
+test "finding goes to the first match from here, then round the sheet both ways" {
+    let s = state()
+    for r in [0.0f32, 1.0, 2.0] { s.enter_at(4.0, r, "East Side") }
+    s.click(0.0, 1.0)
+    s.look_for("east", false)
+    assert s.found() == ["0 E1", "0 E2", "0 E3"] && slot_name(s.active) == "E2"
+    s.tell(.FindNext(false))
+    s.tell(.FindNext(false))
+    assert slot_name(s.active) == "E1"
+    s.tell(.FindNext(true))
+    assert slot_name(s.active) == "E3"
+    // Only text that holds it exactly counts.
+    s.look_for("eat", false)
+    assert s.found().is_empty() && slot_name(s.active) == "E3"
+}
+
+test "finding in every sheet lists them in order, and going to one shows its sheet" {
+    let s = state()
+    s.look_for("5", true)
+    assert s.found() == ["0 B2", "1 B2"] && s.sheet == 0 && slot_name(s.active) == "A1"
+    s.tell(.FindGo(1))
+    assert s.sheet == 1 && slot_name(s.active) == "B2"
+    s.tell(.FindNext(false))
+    assert s.sheet == 0 && slot_name(s.active) == "B2"
+    // Back to one sheet, it follows the sheet that shows.
+    s.tell(.Find(false))
+    s.tell(.Sheet(1))
+    while s.seek() {}
+    assert s.found() == ["1 B2"]
+}
+
+test "a number is found by how it shows and by its value, and a change is looked through again" {
+    let s = state()
+    s.enter_at(4.0, 0.0, "$$1,250.50")
+    s.enter_at(5.0, 0.0, "=E1*2")
+    s.look_for("$$1,25", false)
+    assert s.found() == ["0 E1"]
+    s.look_for("1250.5", false)
+    assert s.found() == ["0 E1"]
+    s.look_for("2501", false)
+    assert s.found() == ["0 F1"]
+    s.enter_at(4.0, 0.0, "7")
+    while s.seek() {}
+    assert s.found().is_empty()
+}
