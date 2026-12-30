@@ -1,0 +1,4 @@
+/// Only links the fonts.
+namespace sheets.windows
+
+pub fn linked() -> bool { std.os.target() is .Windows }

@@ -1,0 +1,6 @@
+/// The fonts inside the Windows program, which build.sh makes into a library.
+Package {
+    name: "sheets.windows"
+    version: "0.1.0"
+    ffi: Ffi { windows: Link { libs: ["sheets_resources"], lib_dirs: ["."] } }
+}

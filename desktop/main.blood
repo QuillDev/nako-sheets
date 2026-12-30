@@ -84,12 +84,30 @@ priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sh
     }
 }
 
+/// Inter by face. It sits in a folder beside the program, or inside it on Windows, which can only read it from a file.
+priv fn fonts(folder: str) -> Vec<(u8, str)> needs { nako.native.Files, std.sys.Fs } {
+    let is_inside = sheets.windows.linked()
+    let from = if is_inside { std.path.join(folder, "fonts") } else { std.path.join(nako.native.asset_folder("."), "fonts") }
+    if is_inside {
+        let _ = try std.sys.Fs.make_dir_all(from)
+        for name in ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-LICENSE.txt"] {
+            let to = std.path.join(from, name)
+            let .Some(bytes) = nako.native.built_in(name) else { continue }
+            if (try std.sys.Fs.read(to)).ok() is .Some(had) && had == bytes { continue }
+            let _ = try std.sys.Fs.write_atomic(to, bytes)
+        }
+    }
+    [(0u8, std.path.join(from, "Inter-Regular.ttf")), (1u8, std.path.join(from, "Inter-Medium.ttf"))]
+}
+
 priv fn run(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sheets.app.News>) -> u8 needs { ui.WindowHost, nako.native.Files, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, sheets.app.Msg>()
     defer r.close()
     r.set_idle_wait_ms(30)
-    let s = sheets.app.State { text: nako.native.text_sizes() }
     let folder = std.path.join(nako.native.config_root(), "nako-sheets")
+    let faces = fonts(folder)
+    for (face, file) in faces { r.font(face, file) }
+    let s = sheets.app.State { text: nako.native.text_sizes(faces) }
     s.is_dark = (try std.sys.Fs.read_text(std.path.join(folder, "theme"))).ok() == Option<str>.Some("dark")
     let was_dark = s.is_dark
     let glided: u64 = 0
