@@ -1,5 +1,5 @@
 // Reads pieces of a file on another core. One message in, one answer out.
-let wasm, answer, stream, tag, held
+let wasm, answer, stream, tag, held, failure
 const ready = WebAssembly.instantiateStreaming(fetch('worker.wasm'), { env: {
   sheets_out: (p, n) => { answer = { bytes: memory(p, n).slice() } },
   sheets_bad: (p, n) => { answer = { bad: new TextDecoder().decode(memory(p, n)) } },
@@ -79,7 +79,13 @@ const jobs = {
 onmessage = async ({ data }) => {
   try {
     await ready
+    if (failure) return postMessage({ error: failure })
     const said = await jobs[data.kind](data)
     postMessage(said, said.bytes ? [said.bytes.buffer] : [])
-  } catch (error) { postMessage({ error: `${error?.message ?? error}` }) }
+  } catch (error) {
+    // The pool may already have queued another piece, but a trapped instance can't run it.
+    wasm = null
+    failure = String(error?.message ?? error) || 'A helper stopped'
+    postMessage({ error: failure })
+  }
 }
