@@ -29,7 +29,6 @@
   let page, id, loading = false, pieces = [], said = ''
   function onError(error) {
     console.error(error)
-    page?.stop()
     document.querySelector('canvas').hidden = true
     const note = document.querySelector('p')
     note.textContent = loading ? 'This file needs more memory than a browser tab gets. Reload the page, or open it in the desktop app.' : `Something broke: ${error.message}. Reload the page.`
@@ -38,20 +37,23 @@
   const memory = (p, n) => new Uint8Array(page.wasm.memory.buffer, p >>> 0, n >>> 0)
   // Calls the program with some bytes, each as where it is and how long.
   function lend(all, call) {
-    const { wasm } = page
-    const at = all.map(b => {
-      const p = wasm.blood_alloc(Math.max(b.length, 1), 16) >>> 0
-      if (!p) throw Error('No memory')
-      return p
-    })
-    all.forEach((b, i) => memory(at[i], b.length).set(b))
-    const got = call(all.flatMap((b, i) => [at[i], b.length]))
-    all.forEach((b, i) => wasm.blood_free(at[i], Math.max(b.length, 1)))
-    return got
+    const { wasm, signal } = page
+    signal.throwIfAborted()
+    try {
+      const at = all.map(b => {
+        const p = wasm.blood_alloc(Math.max(b.length, 1), 16) >>> 0
+        if (!p) throw Error('No memory')
+        return p
+      })
+      all.forEach((b, i) => memory(at[i], b.length).set(b))
+      const got = call(all.flatMap((b, i) => [at[i], b.length]))
+      if (!signal.aborted) all.forEach((b, i) => wasm.blood_free(at[i], Math.max(b.length, 1)))
+      return got
+    } catch (error) { page.fail(error); throw error }
   }
   // The file stays on this computer. It is read here a piece at a time.
   async function open(file) {
-    if (!file || loading) return
+    if (!file || loading || !page || page.signal.aborted) return
     const { wasm } = page
     try {
       if (!lend([new TextEncoder().encode(file.name)], p => wasm.sheets_start(id, p[0], p[1], file.size))) return
@@ -59,7 +61,7 @@
       if (await load(file, { wasm, id, lend, told: () => JSON.parse(said), wake: page.wake })) document.title = file.name
       loading = false
       page.wake()
-    } catch (error) { onError(error) }
+    } catch (error) { page.fail(error) }
   }
   picker.addEventListener('change', () => { open(picker.files[0]); picker.value = '' })
   const today = () => { const now = new Date(); return (now - now.getTimezoneOffset() * 60000) / 86400000 + 25569 }
@@ -88,6 +90,6 @@
     id = page.wasm.native_open(innerWidth, innerHeight, document.documentElement.classList.contains('dark') ? 1 : 0)
     if (!id) throw Error('the window could not open')
     page.run(() => page.wasm.native_turn(id, innerWidth, innerHeight, today(), document.hidden ? 900 : 40))
-  } catch (error) { onError(error) }
+  } catch (error) { if (page) page.fail(error); else onError(error) }
 </script>
 </html>

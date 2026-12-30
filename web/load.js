@@ -137,7 +137,7 @@ export async function load(file, { wasm, id, lend, told, wake }) {
     const head = await read(0, 4)
     if (head[0] === 80 && head[1] === 75) { if (!await xlsx()) return false }
     else if (!await csv()) await fromTop()
-    wasm.sheets_done(id)
+    lend([], () => wasm.sheets_done(id))
     return true
   } finally { pool.stop() }
 }
