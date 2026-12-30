@@ -30,14 +30,15 @@ test "reading in stripes gives the same sheet, or none when a cut is inside a ce
         let want = read_csv(b, "Sheet1")
         let (whole, cut) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         want.write_csv(0, 0, want.sheets[0].rows, mut whole)
-        provide { std.tasks.Tasks.Deterministic } {
-            let got = read_csv_wide(b, { _ => () }, 3)
-            assert got.is_some() == is_plain
-            if got is .Some(book) {
-                assert book.sheets[0].rows == want.sheets[0].rows
-                book.write_csv(0, 0, book.sheets[0].rows, mut cut)
-                assert cut.to_str()? == whole.to_str()?
-            }
+        let got = read_stripes(b, { _ => () }, 3, 2,
+            { batch, mark => [read_stripe(b, s, mark) for s in batch] },
+            { sheet => [join_column(sheet, j) for j in 0..sheet.wide] },
+        )
+        assert got.is_some() == is_plain
+        if got is .Some(book) {
+            assert book.sheets[0].rows == want.sheets[0].rows
+            book.write_csv(0, 0, book.sheets[0].rows, mut cut)
+            assert cut.to_str()? == whole.to_str()?
         }
     }
 }
