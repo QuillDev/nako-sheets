@@ -1,0 +1,78 @@
+/// Packs bytes for a zip a piece at a time. Pieces don't refer to each other, so they join into one stream.
+namespace sheets.core
+
+priv const SPOTS: u64 = 32_768
+
+/// `codes` and `sizes` are the fixed letters' bits, `longs` a match length's letter and `fars` a distance's.
+struct Packer { codes: Vec<u32> = [], sizes: Vec<u8> = [], longs: Vec<u8> = [], fars: Vec<u8> = [], spots: Vec<u32> = [], held: u64 = 0, count: u64 = 0 }
+
+fn Packer.new() -> Packer {
+    let p = Packer { spots: Vec.filled(SPOTS, 0) }
+    for i in 0..288u64 {
+        let (code, size): (u64, u64) = if i < 144 { (0x30 + i, 8) } else if i < 256 { (0x190 + i - 144, 9) } else if i < 280 { (i - 256, 7) } else { (0xc0 + i - 280, 8) }
+        p.codes.push(std.compress.deflate.reverse_bits(code.to_u32(), size))
+        p.sizes.push(size.to_u8())
+    }
+    let k: u64 = 0
+    for n in 0..259u64 {
+        while k < 28 { if std.compress.deflate.LENGTH_BASE[k + 1].to_u64() > n { break }; k += 1 }
+        p.longs.push(k.to_u8())
+    }
+    // Distances past 256 are looked up by their higher bits.
+    k = 0
+    for n in 0..257u64 { while k < 29 { if std.compress.deflate.DIST_BASE[k + 1].to_u64() > n { break }; k += 1 }; p.fars.push(k.to_u8()) }
+    k = 0
+    for n in 0..257u64 { while k < 29 { if std.compress.deflate.DIST_BASE[k + 1].to_u64() > n * 128 + 1 { break }; k += 1 }; p.fars.push(k.to_u8()) }
+    p
+}
+
+priv fn Packer.bits(mut p: Packer, value: u64, size: u64, mut out: Vec<u8>) {
+    p.held = p.held | (value << p.count)
+    p.count += size
+    while p.count >= 8 { out.push((p.held & 255).to_u8()); p.held = p.held >> 8; p.count -= 8 }
+}
+priv fn Packer.letter(mut p: Packer, n: u64, mut out: Vec<u8>) { let (code, size) = (p.codes[n].to_u64(), p.sizes[n].to_u64()); p.bits(code, size, mut out) }
+
+@overflow(wrap)
+priv fn spot_of(four: u32) -> u64 { ((four * 2654435761u32) >> 17).to_u64() }
+
+/// Adds `b` packed to `out`, ending on a whole byte.
+fn Packer.pack(mut p: Packer, b: [u8], is_last: bool, mut out: Vec<u8>) {
+    for i in 0..SPOTS { p.spots[i] = 0 }
+    p.bits(if is_last { 1 } else { 0 }, 1, mut out)
+    p.bits(1, 2, mut out)
+    let (i, n) = (0u64, b.len())
+    while i < n {
+        if i + 4 <= n {
+            let four = std.bytes.load_u32_le(b, i)
+            let spot = spot_of(four)
+            let had = p.spots[spot].to_u64()
+            p.spots[spot] = (i + 1).to_u32()
+            if had > 0 && i + 1 - had <= 32_768 {
+                let from = had - 1
+                if std.bytes.load_u32_le(b, from) == four {
+                    let (size, most) = (4u64, std.num.min(n - i, 258))
+                    while size < most { if b[from + size] != b[i + size] { break }; size += 1 }
+                    let long = p.longs[size].to_u64()
+                    p.letter(257 + long, mut out)
+                    p.bits(size - std.compress.deflate.LENGTH_BASE[long].to_u64(), std.compress.deflate.LENGTH_EXTRA[long].to_u64(), mut out)
+                    let away = i - from
+                    let far = (if away <= 256 { p.fars[away] } else { p.fars[257 + ((away - 1) >> 7)] }).to_u64()
+                    p.bits(std.compress.deflate.reverse_bits(far.to_u32(), 5).to_u64(), 5, mut out)
+                    p.bits(away - std.compress.deflate.DIST_BASE[far].to_u64(), std.compress.deflate.DIST_EXTRA[far].to_u64(), mut out)
+                    i += size
+                    continue
+                }
+            }
+        }
+        p.letter(b[i].to_u64(), mut out)
+        i += 1
+    }
+    p.letter(256, mut out)
+    if !is_last {
+        // An empty stored block fills up the byte.
+        p.bits(0, 3, mut out)
+        if p.count > 0 { p.bits(0, 8 - p.count, mut out) }
+        for x in [0u8, 0u8, 255u8, 255u8] { out.push(x) }
+    } else if p.count > 0 { p.bits(0, 8 - p.count, mut out) }
+}

@@ -1,0 +1,242 @@
+/// Writes a workbook for Excel, a piece at a time.
+namespace sheets.core
+
+priv const NEWER: [str; 14] = ["XLOOKUP", "XMATCH", "UNIQUE", "CONCAT", "TEXTJOIN", "IFS", "SWITCH", "MINIFS", "MAXIFS", "STDEV.S", "STDEV.P", "VAR.S", "VAR.P", "FILTER"]
+priv const PART: u64 = 1_048_576
+
+priv struct Entry { path: str, at: u64, crc: u32 = 0, size: u64 = 0, full: u64 = 0 }
+
+/// `widths` are the columns' widths in points by sheet and column. `file` counts the parts written: the small ones, the shared texts, then each sheet.
+pub struct Saver { widths: Map<(u64, u64), f32> = Map.new(), packer: Packer, entries: Vec<Entry> = [], text: std.bytes.Bytes = std.bytes.Bytes.new(), file: u64 = 0, row: u64 = 0, is_open: bool = false, wrote: u64 = 0, done: u64 = 0, all: u64 = 0, byc: Vec<Vec<u64>> = [], next: Vec<u64> = [] }
+
+pub fn Saver.new(m: Model, widths: Map<(u64, u64), f32>) -> Saver {
+    let all = m.book.texts.len()
+    for s in m.book.sheets { all += s.rows * std.num.max(s.columns.len(), 1) }
+    Saver { widths: widths.clone(), packer: Packer.new(), all }
+}
+pub fn Saver.share(s: Saver) -> f32 { (s.done.to_f64() / std.num.max(s.all, 1).to_f64()).to_f32() }
+
+/// Text for xml, without the control characters it can't hold.
+priv fn escape(b: [u8], mut out: std.bytes.Bytes) {
+    for c in b {
+        if c == '&' { out.push_str("&amp;") } else if c == '<' { out.push_str("&lt;") } else if c == '>' { out.push_str("&gt;") } else if c == '"' { out.push_str("&quot;") } else if c == '\r' { out.push_str("&#13;") } else if c >= 32 || c == '\n' || c == '\t' { out.push_byte(c) }
+    }
+}
+
+/// A formula as Excel keeps it: no equals sign, and newer functions with their prefix.
+fn kept_formula(text: str) -> str {
+    let (b, out, i) = (std.bytes.of_str(text), std.bytes.Bytes.new(), 1u64)
+    while i < b.len() {
+        if b[i] == '"' || b[i] == '\'' {
+            let (mark, from) = (b[i], i)
+            i += 1
+            while i < b.len() { if b[i] == mark { break }; i += 1 }
+            i = std.num.min(i + 1, b.len())
+            out.push_bytes(b.view_of()[from..i])
+            continue
+        }
+        if !is_word(b[i]) { out.push_byte(b[i]); i += 1; continue }
+        let from = i
+        while i < b.len() { if !is_word(b[i]) { break }; i += 1 }
+        let word = std.text.from_utf8_lossy(b.view_of()[from..i])
+        let is_call = if i < b.len() { b[i] == '(' } else { false }
+        if is_call { for name in NEWER { if name == upper(word) { out.push_str(if name == "FILTER" { "_xlfn._xlws." } else { "_xlfn." }) } } }
+        out.push_str(word)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn small_part(m: Model, k: u64) -> Option<(str, str)> {
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    let kinds = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let rels = "http://schemas.openxmlformats.org/package/2006/relationships"
+    let own = std.bytes.Bytes.new()
+    own.push_str(head)
+    let n = m.book.sheets.len()
+    if k == 0 {
+        own.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>")
+        for i in 1..=n { own.push_str("<Override PartName=\"/xl/worksheets/sheet$i.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>") }
+        own.push_str("</Types>")
+        return .Some(("[Content_Types].xml", own.to_str() ?? ""))
+    }
+    if k == 1 {
+        own.push_str("<Relationships xmlns=\"$rels\"><Relationship Id=\"rId1\" Type=\"$kinds/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+        return .Some(("_rels/.rels", own.to_str() ?? ""))
+    }
+    if k == 2 {
+        own.push_str("<workbook xmlns=\"$main\" xmlns:r=\"$kinds\"><sheets>")
+        for i in 0..n { own.push_str("<sheet name=\""); escape(std.bytes.of_str(m.book.sheets[i].name), mut own); own.push_str("\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>") }
+        own.push_str("</sheets><calcPr calcId=\"191029\"/></workbook>")
+        return .Some(("xl/workbook.xml", own.to_str() ?? ""))
+    }
+    if k == 3 {
+        own.push_str("<Relationships xmlns=\"$rels\">")
+        for i in 1..=n { own.push_str("<Relationship Id=\"rId$i\" Type=\"$kinds/worksheet\" Target=\"worksheets/sheet$i.xml\"/>") }
+        own.push_str("<Relationship Id=\"rId${n + 1}\" Type=\"$kinds/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId${n + 2}\" Type=\"$kinds/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>")
+        return .Some(("xl/_rels/workbook.xml.rels", own.to_str() ?? ""))
+    }
+    if k == 4 {
+        // Every format, then the two that dates without one are shown in.
+        let looks = m.book.looks.clone()
+        looks.push("yyyy-mm-dd")
+        looks.push("yyyy-mm-dd hh:mm:ss")
+        own.push_str("<styleSheet xmlns=\"$main\"><numFmts count=\"${looks.len()}\">")
+        for i in 0..looks.len() { own.push_str("<numFmt numFmtId=\"${i + 164}\" formatCode=\""); escape(std.bytes.of_str(looks[i]), mut own); own.push_str("\"/>") }
+        own.push_str("</numFmts><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"${looks.len()}\">")
+        for i in 0..looks.len() { own.push_str("<xf numFmtId=\"${if i == 0 { 0 } else { i + 164 }}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"${if i == 0 { "" } else { " applyNumberFormat=\"1\"" }}/>") }
+        own.push_str("</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>")
+        return .Some(("xl/styles.xml", own.to_str() ?? ""))
+    }
+    .None
+}
+
+priv fn Saver.begin(mut s: Saver, path: str, mut out: std.bytes.Bytes) {
+    s.entries.push(Entry { path: path.clone(), at: s.wrote })
+    let from = out.len()
+    out.push_u32_le(0x04034b50)
+    // The sizes come after the bytes, and names are utf-8.
+    for n in [20u16, 0x0808u16, 8u16, 0u16, 0x21u16] { out.push_u16_le(n) }
+    for _ in 0..3u64 { out.push_u32_le(0) }
+    out.push_u16_le(path.len().to_u16())
+    out.push_u16_le(0)
+    out.push_str(path)
+    s.wrote += out.len() - from
+    s.is_open = true
+}
+
+/// Packs what is in `text`, and closes the part when it is the last of it.
+priv fn Saver.flush(mut s: Saver, is_last: bool, mut out: std.bytes.Bytes) {
+    let (k, from) = (s.entries.len() - 1, out.len())
+    let packed: Vec<u8> = []
+    s.packer.pack(s.text.view_of(), is_last, mut packed)
+    s.entries[k].crc = std.hash.crc32_from(s.entries[k].crc, s.text.view_of())
+    s.entries[k].full += s.text.len()
+    s.entries[k].size += packed.len()
+    s.text.clear()
+    out.push_bytes(packed)
+    if is_last {
+        out.push_u32_le(0x08074b50)
+        out.push_u32_le(s.entries[k].crc)
+        if s.entries[k].full >= 0xffffffff || s.entries[k].size >= 0xffffffff { out.push_u64_le(s.entries[k].size); out.push_u64_le(s.entries[k].full) } else { out.push_u32_le(s.entries[k].size.to_u32()); out.push_u32_le(s.entries[k].full.to_u32()) }
+        s.is_open = false
+        s.file += 1
+        s.row = 0
+    }
+    s.wrote += out.len() - from
+}
+
+priv fn Saver.finish(mut s: Saver, mut out: std.bytes.Bytes) {
+    let (start, before) = (s.wrote, out.len())
+    for e in s.entries {
+        let is_big = e.size >= 0xffffffff || e.full >= 0xffffffff || e.at >= 0xffffffff
+        out.push_u32_le(0x02014b50)
+        for n in [if is_big { 45u16 } else { 20u16 }, if is_big { 45u16 } else { 20u16 }, 0x0808u16, 8u16, 0u16, 0x21u16] { out.push_u16_le(n) }
+        out.push_u32_le(e.crc)
+        for n in [e.size, e.full] { out.push_u32_le(if is_big { 0xffffffff } else { n.to_u32() }) }
+        out.push_u16_le(e.path.len().to_u16())
+        out.push_u16_le(if is_big { 28 } else { 0 })
+        for _ in 0..3u64 { out.push_u16_le(0) }
+        out.push_u32_le(0)
+        out.push_u32_le(if is_big { 0xffffffff } else { e.at.to_u32() })
+        out.push_str(e.path)
+        if is_big { out.push_u16_le(1); out.push_u16_le(24); for n in [e.full, e.size, e.at] { out.push_u64_le(n) } }
+    }
+    let (size, count) = (out.len() - before, s.entries.len())
+    let is_big = start + size >= 0xffffffff
+    if is_big {
+        out.push_u32_le(0x06064b50)
+        out.push_u64_le(44)
+        out.push_u16_le(45)
+        out.push_u16_le(45)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        for n in [count, count, size, start] { out.push_u64_le(n) }
+        out.push_u32_le(0x07064b50)
+        out.push_u32_le(0)
+        out.push_u64_le(start + size)
+        out.push_u32_le(1)
+    }
+    out.push_u32_le(0x06054b50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(if is_big { 0xffffffff } else { size.to_u32() })
+    out.push_u32_le(if is_big { 0xffffffff } else { start.to_u32() })
+    out.push_u16_le(0)
+}
+
+priv fn Saver.head(mut s: Saver, m: Model, k: u64) {
+    s.text.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+    let cols = ""
+    for j in 0..std.num.max(m.book.sheets[k].columns.len(), 64) { if s.widths.lookup((k, j)) is .Some(w) { cols.push("<col min=\"${j + 1}\" max=\"${j + 1}\" width=\"${plain(std.f64.round(w.to_f64() / 7.0 * 100.0) / 100.0)}\" customWidth=\"1\"/>") } }
+    if !cols.is_empty() { s.text.push_str("<cols>$cols</cols>") }
+    s.text.push_str("<sheetData>")
+    // Each column's formulas from the top down.
+    s.byc = [[] for _ in m.book.sheets[k].columns]
+    s.next = Vec.filled(s.byc.len(), 0)
+    for i in 0..m.formulas.len() { let f = m.formulas[i]; if f.sheet == k && f.column < s.byc.len() { s.byc[f.column].push(i) } }
+    for j in 0..s.byc.len() { s.byc[j].sort_by({ a, b => if m.formulas[a].first < m.formulas[b].first { .Less } else if m.formulas[a].first > m.formulas[b].first { .Greater } else { .Equal } }) }
+}
+
+priv fn Saver.one_row(mut s: Saver, m: Model, k: u64, r: u64, names: Vec<str>) {
+    let is_open = false
+    for j in 0..m.book.sheets[k].columns.len() {
+        let c = m.book.sheets[k].cell(r, j)
+        let look = m.book.sheets[k].look(r, j)
+        while s.next[j] < s.byc[j].len() { if m.formulas[s.byc[j][s.next[j]]].last >= r { break }; s.next[j] += 1 }
+        let own: Option<u64> = if s.next[j] < s.byc[j].len() { let i = s.byc[j][s.next[j]]; if m.formulas[i].first <= r { .Some(i) } else { .None } } else { .None }
+        if c.kind == EMPTY && own is .None { continue }
+        if !is_open { s.text.push_str("<row r=\"${r + 1}\">"); is_open = true }
+        if look == 0 && c.kind == DATE { look = m.book.looks.len() + (if std.f64.floor(c.value) == c.value { 0 } else { 1 }) }
+        s.text.push_str("<c r=\"")
+        s.text.push_str(names[j])
+        s.text.push_u64(r + 1)
+        s.text.push_byte('"')
+        if look > 0 { s.text.push_str(" s=\""); s.text.push_u64(look); s.text.push_byte('"') }
+        // A formula's text can't be in the shared list.
+        if c.kind == TEXT { s.text.push_str(if own is .None { " t=\"s\"" } else { " t=\"str\"" }) } else if c.kind == BOOL { s.text.push_str(" t=\"b\"") } else if c.kind == ERROR { s.text.push_str(" t=\"e\"") }
+        s.text.push_byte('>')
+        if own is .Some(i) {
+            let f = m.formulas[i]
+            if f.tall * f.wide > 1 { s.text.push_str("<f t=\"array\" ref=\"${names[j]}${r + 1}:${column_name(j + f.wide - 1)}${r + f.tall}\">") } else { s.text.push_str("<f>") }
+            let text = kept_formula(moved(f.text, r.to_i64() - f.row.to_i64(), 0))
+            escape(std.bytes.of_str(text), mut s.text)
+            s.text.push_str("</f>")
+        }
+        if c.kind != EMPTY {
+            s.text.push_str("<v>")
+            if c.kind == TEXT && own is .None { s.text.push_u64(c.value.to_u64()) } else if c.kind == TEXT || c.kind == ERROR { escape(m.book.texts.raw(c.value.to_u64()), mut s.text) } else { s.text.push_str(full_number(c.value)) }
+            s.text.push_str("</v>")
+        }
+        s.text.push_str("</c>")
+    }
+    if is_open { s.text.push_str("</row>") }
+}
+/// Every digit, so nothing changes on the way.
+priv fn full_number(x: f64) -> str { let out: str = ""; out.push_f64_shortest_compact(x); if out == "-0" { "0" } else { out } }
+
+/// Adds the next piece of the file to `out`. False once that was the last.
+pub fn Saver.step(mut s: Saver, m: Model, mut out: std.bytes.Bytes) -> bool {
+    if small_part(m, s.file) is .Some((path, text)) { s.begin(path, mut out); s.text.push_str(text); s.flush(true, mut out); return true }
+    if s.file == 5 {
+        let n = m.book.texts.len()
+        if !s.is_open { s.begin("xl/sharedStrings.xml", mut out); s.text.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" uniqueCount=\"$n\">") }
+        while s.row < n && s.text.len() < PART { s.text.push_str("<si><t xml:space=\"preserve\">"); escape(m.book.texts.raw(s.row), mut s.text); s.text.push_str("</t></si>"); s.row += 1; s.done += 1 }
+        let is_last = s.row >= n
+        if is_last { s.text.push_str("</sst>") }
+        s.flush(is_last, mut out)
+        return true
+    }
+    let k = s.file - 6
+    if k >= m.book.sheets.len() { s.finish(mut out); return false }
+    if !s.is_open { s.begin("xl/worksheets/sheet${k + 1}.xml", mut out); s.head(m, k) }
+    let (rows, wide) = (m.book.sheets[k].rows, std.num.max(m.book.sheets[k].columns.len(), 1))
+    let names = [column_name(j) for j in 0..wide]
+    while s.row < rows && s.text.len() < PART { let r = s.row; s.one_row(m, k, r, names); s.row += 1; s.done += wide }
+    let is_last = s.row >= rows
+    if is_last { s.text.push_str("</sheetData></worksheet>") }
+    s.flush(is_last, mut out)
+    true
+}

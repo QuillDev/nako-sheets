@@ -26,7 +26,8 @@ pub enum Msg {
     Enter
     Cancel
     Open
-    Save
+    /// Saves every sheet as a workbook, or this one as csv.
+    Save { is_csv: bool }
     Fill
     Sheet(u64)
     /// Slides the sheet names sideways.
@@ -50,7 +51,7 @@ pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last:
 pub struct Clip { pub text: str, pub rows: Vec<Vec<str>>, pub from: Slot, pub looks: Vec<Vec<u64>> }
 
 /// The book goes along to be saved and comes back when it is done.
-pub enum Job { Pick, Open(str), Save { model: sheets.core.Model, sheet: u64, path: str } }
+pub enum Job { Pick, Open(str), Save { model: sheets.core.Model, sheet: u64, path: str, is_csv: bool, widths: Map<(u64, u64), f32> } }
 pub enum News { Nothing, Went { doing: str, share: f32 }, Opened { path: str, model: sheets.core.Model }, Back { model: sheets.core.Model, note: str }, Failed(str) }
 
 @derive(Copy, Eq)
@@ -118,6 +119,7 @@ pub struct State {
     pub calc: Option<sheets.core.Refresh> = .None
     pub turns: u64 = 0
     pub saves_next: bool = false
+    pub is_csv: bool = false
     /// What Undo and Redo put back, the last one first to go.
     pub undos: Vec<sheets.core.Snapshot> = []
     pub redos: Vec<sheets.core.Snapshot> = []
@@ -387,7 +389,7 @@ priv fn State.start_save(mut s: State) {
     s.is_busy = true
     s.doing = "Saving"
     s.share = .Some(0.0)
-    s.jobs.push(.Save { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, path: s.path.clone() })
+    s.jobs.push(.Save { model: std.mem.replace(mut s.model, sheets.core.Model {}), sheet: s.sheet, path: s.path.clone(), is_csv: s.is_csv, widths: s.sized.clone() })
 }
 
 /// `looks` are the formats that go along with a paste.
@@ -749,7 +751,7 @@ priv fn State.key(mut s: State, key: ui.KeyIn, mods: ui.Mods, at: Point, mut cmd
         .Delete | .Backspace => { let b = s.block(); s.edit(.Clear(b)) },
         .F { n } => if n == 2 { let text = s.model.text(s.sheet, s.active.row, s.active.column); s.begin(move text, mut cmds) },
         .Char { ch } => {
-            if ch == 'c' { s.take_copy() } else if ch == 'v' { s.wants_paste = true } else if ch == 'd' { let b = s.block(); if b.bottom > b.top { s.edit(.Fill { row: b.top, last: b.bottom, left: b.left, right: b.right }) } } else if ch == 'a' { s.active = Slot {}; s.head = Slot { row: std.num.max(s.rows(), 1) - 1, column: std.num.max(s.columns(), 1) - 1 }; s.total() } else if ch == 'o' { cmds.send(.Open) } else if ch == 's' { cmds.send(.Save) } else if ch == 'z' || ch == 'Z' { s.go_back(mods.shift) } else if ch == 'y' { s.go_back(true) }
+            if ch == 'c' { s.take_copy() } else if ch == 'v' { s.wants_paste = true } else if ch == 'd' { let b = s.block(); if b.bottom > b.top { s.edit(.Fill { row: b.top, last: b.bottom, left: b.left, right: b.right }) } } else if ch == 'a' { s.active = Slot {}; s.head = Slot { row: std.num.max(s.rows(), 1) - 1, column: std.num.max(s.columns(), 1) - 1 }; s.total() } else if ch == 'o' { cmds.send(.Open) } else if ch == 's' { cmds.send(.Save { is_csv: false }) } else if ch == 'z' || ch == 'Z' { s.go_back(mods.shift) } else if ch == 'y' { s.go_back(true) }
         },
         _ => (),
     }
@@ -869,7 +871,8 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Cancel => if !s.hints().is_empty() { s.is_hinting = false } else { if s.is_away() { s.look_at(s.home) }; s.draft = .None; s.pointed = .None; s.note = ""; cmds.focus(grid_id()) },
         .Open => { s.is_busy = true; s.jobs.push(.Pick) },
-        .Save => if s.apply() && !s.is_busy {
+        .Save { is_csv } => if s.apply() && !s.is_busy {
+            s.is_csv = is_csv
             s.start_save()
         },
         .Fill => if s.apply() {

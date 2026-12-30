@@ -1,16 +1,28 @@
 namespace sheets.desktop
 
 /// A name beside the opened file that isn't taken, so nothing is written over.
-priv fn free_name(path: str, home: str) -> str needs { std.sys.Fs } {
+priv fn free_name(path: str, home: str, kind: str) -> str needs { std.sys.Fs } {
     let base = if path.is_empty() { std.path.join(home, "sheet") } else { path.clone() }
     let dot = base.len()
     for i in 0..base.len() { if base.byte(i) == '.' { dot = i } else if base.byte(i) == '/' { dot = base.len() } }
     let stem = base[0..dot].clone()
     let n: u64 = 1
     loop {
-        let name = if n == 1 { "$stem edited.csv" } else { "$stem edited $n.csv" }
+        let name = if n == 1 { "$stem edited.$kind" } else { "$stem edited $n.$kind" }
         if !(std.sys.Fs.exists(name) ?? true) || n > 999 { return name }
         n += 1
+    }
+}
+
+priv fn save_workbook(m: sheets.core.Model, widths: Map<(u64, u64), f32>, path: str, went: f32 -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (s, out, goes_on) = (sheets.core.Saver.new(m, widths), std.bytes.Bytes.new(), true)
+    while goes_on {
+        out.clear()
+        goes_on = s.step(m, mut out)
+        std.sys.Fs.write_all(fd, out.view_of())?
+        went(s.share())
     }
 }
 
@@ -62,9 +74,9 @@ priv fn answer(jobs: std.sync.Channel<sheets.app.Job>, news: std.sync.Channel<sh
                 if picked is .Some(paths) { if paths.is_empty() { .Nothing } else { open(paths[0], news) } } else { .Failed("Can't show the file picker. Drop a file on the window instead.") }
             },
             .Open(path) => open(path, news),
-            .Save { model, sheet, path } => {
-                let name = free_name(path, home)
-                let note = try { save(model.book, sheet, name, { x => let _ = news.send(.Went { doing: "Saving", share: x }) })?; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }
+            .Save { model, sheet, path, is_csv, widths } => {
+                let name = free_name(path, home, if is_csv { "csv" } else { "xlsx" })
+                let note = try { if is_csv { save(model.book, sheet, name, { x => let _ = news.send(.Went { doing: "Saving", share: x }) })? } else { save_workbook(model, widths, name, { x => let _ = news.send(.Went { doing: "Saving", share: x }) })? }; "Saved $name" } catch { std.sys.IoError { .. } => "Can't save $name" }
                 .Back { model: move model, note }
             },
         }

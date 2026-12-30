@@ -1,4 +1,4 @@
-/// `sheets FILE` lists what a file holds, and `sheets FILE FORMULA...` works out each formula on its first sheet.
+/// `sheets FILE --save OUT.xlsx` writes a workbook. `sheets FILE` lists what a file holds, and `sheets FILE FORMULA...` works out each formula on its first sheet.
 namespace sheets.cli
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -9,6 +9,14 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let m = try { sheets.core.open_file(args[0], { _ => () })? } catch {
             sheets.core.BadFile { why } => { std.sys.Stdio.eprintln(why); return 1 },
             std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't open $path"); return 1 },
+        }
+        if args.len() == 3 && args[1] == "--save" {
+            let fd = std.sys.Fs.open(args[2], .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let (s, out, goes_on) = (sheets.core.Saver.new(m, Map.new()), std.bytes.Bytes.new(), true)
+            while goes_on { out.clear(); goes_on = s.step(m, mut out); std.sys.Fs.write_all(fd, out.view_of())? }
+            std.sys.Stdio.eprintln("${(std.sys.Clock.now() - start) / 1000000} ms")
+            return 0
         }
         let book = std.mem.replace(mut m.book, sheets.core.Book {})
         for s in book.sheets { std.sys.Stdio.write_out("${s.name}: ${s.rows} rows, ${s.columns.len()} columns\n")? }

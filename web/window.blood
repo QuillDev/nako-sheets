@@ -15,7 +15,8 @@ extern service Browser {
 
 /// `Csv` reads from the top, and `Parts` puts together what the helpers read.
 priv enum Load { None, New, Csv(sheets.core.CsvReader), Parts(sheets.core.Join) }
-priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0 }
+/// `saver` writes a workbook, and without it the sheet goes out as csv.
+priv struct Saving { model: sheets.core.Model, sheet: u64, at: u64 = 0, saver: Option<sheets.core.Saver> = .None }
 
 priv struct Page { runner: ui.app.Runner<ui.app.Main, sheets.app.Msg>, state: sheets.app.State, w: f32, h: f32, was_dark: bool, glided: u64 = 0, load: Load = .None, size: u64 = 0, fed: u64 = 0, name: str = "", todo: Vec<sheets.app.Job> = [], rests: u64 = 0, saving: Option<Saving> = .None, files: Vec<sheets.core.Packed> = [] }
 
@@ -86,9 +87,25 @@ fn Page.hear(mut p: Page, move news: sheets.app.News) needs { ui.WindowHost } {
 
 priv fn Page.has_more(p: Page) -> bool { p.saving is .Some(_) }
 
+fn Page.saved(mut p: Page, move s: Saving, kind: str) needs { ui.WindowHost, Browser } {
+    let name = "${stem(if p.name.is_empty() { "sheet" } else { p.name })} edited.$kind"
+    Browser.saved(std.bytes.of_str(name))
+    let Saving { model, .. } = move s
+    p.hear(.Back { model: move model, note: "Saved $name" })
+}
+
 /// Does the next bit of slow work. False when there is none.
 fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
     if move std.mem.replace(mut p.saving, .None) is .Some(s) {
+        if move std.mem.replace(mut s.saver, .None) is .Some(own) {
+            let (w, out) = (move own, std.bytes.Bytes.new())
+            let goes_on = w.step(s.model, mut out)
+            Browser.piece(out.view_of())
+            p.state.share = .Some(w.share())
+            if goes_on { s.saver = .Some(move w); p.saving = .Some(move s); return true }
+            p.saved(move s, "xlsx")
+            return true
+        }
         let rows = s.model.book.sheets[s.sheet].rows
         let to = std.num.min(s.at + ROWS, rows)
         let out = std.bytes.Bytes.new()
@@ -97,10 +114,7 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         s.at = to
         p.state.share = .Some((to.to_f64() / rows.to_f64()).to_f32())
         if to < rows { p.saving = .Some(move s); return true }
-        let name = "${stem(if p.name.is_empty() { "sheet" } else { p.name })} edited.csv"
-        Browser.saved(std.bytes.of_str(name))
-        let Saving { model, .. } = move s
-        p.hear(.Back { model: move model, note: "Saved $name" })
+        p.saved(move s, "csv")
         return true
     }
     p.todo.reverse()
@@ -111,7 +125,7 @@ fn Page.work(mut p: Page, now: f64) -> bool needs { ui.WindowHost, Browser } {
         // The page starts a load once a file is picked. Until then nothing is going on.
         .Pick => { Browser.pick(); p.hear(.Nothing) },
         .Open(_) => p.hear(.Nothing),
-        .Save { model, sheet, .. } => { p.saving = .Some(Saving { model: move model, sheet }) },
+        .Save { model, sheet, is_csv, widths, .. } => { let saver: Option<sheets.core.Saver> = if is_csv { .None } else { .Some(sheets.core.Saver.new(model, widths)) }; p.saving = .Some(Saving { model: move model, sheet, saver: move saver }) },
     }
     true
 }

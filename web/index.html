@@ -78,7 +78,7 @@
         sheets_saved(p, n) {
           const link = document.createElement('a')
           link.download = new TextDecoder().decode(memory(p, n))
-          link.href = URL.createObjectURL(new Blob(pieces, { type: 'text/csv' }))
+          link.href = URL.createObjectURL(new Blob(pieces, { type: link.download.endsWith('.csv') ? 'text/csv' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }))
           pieces = []
           link.click()
           setTimeout(() => URL.revokeObjectURL(link.href), 60000)

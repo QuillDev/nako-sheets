@@ -301,7 +301,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: ink(t, nako.ui.PAPER) }) }) { mut v =>
         v.row("bar", ui.Box { h: .Fixed(48.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             button(mut v, t, "open", "Open", false, .Open)
-            button(mut v, t, "save", "Save as CSV", false, .Save)
+            button(mut v, t, "save", "Save", false, .Save { is_csv: false })
+            button(mut v, t, "csv", "Save as CSV", false, .Save { is_csv: true })
             button(mut v, t, "fill", "Fill down", false, .Fill)
             step_button(mut v, t, "undo", "Undo", "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11", !s.undos.is_empty(), .Undo)
             step_button(mut v, t, "redo", "Redo", "m15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13", !s.redos.is_empty(), .Redo)
@@ -321,7 +322,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             if s.is_busy { return }
             if s.has_looks {
                 let x: f32 = 10.0
-                for label in ["Open", "Save as CSV", "Fill down"] { x += s.text.width(label, nako.ui.MEDIUM, 13.0) + 30.0 }
+                for label in ["Open", "Save", "Save as CSV", "Fill down"] { x += s.text.width(label, nako.ui.MEDIUM, 13.0) + 30.0 }
                 look_list(s, mut v, x + 2.0 * 36.0)
                 return
             }
