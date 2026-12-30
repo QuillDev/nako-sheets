@@ -73,7 +73,12 @@ fn Page.turn(mut p: Page, w: f32, h: f32, now: f64, budget: f64) -> u32 needs { 
         let end = ui.WindowHost.now_ns() + (budget * 1e6).to_u64()
         while p.state.step(STEP) && ui.WindowHost.now_ns() < end {}
     }
-    p.runner.set_idle_wait_ms(if p.state.is_gliding() { 0 } else if p.state.is_busy || p.state.calc is .Some(_) { 1 } else { 30 })
+    if p.state.is_finding() {
+        changed = true
+        let end = ui.WindowHost.now_ns() + (budget * 1e6).to_u64()
+        while p.state.seek() && ui.WindowHost.now_ns() < end {}
+    }
+    p.runner.set_idle_wait_ms(if p.state.is_gliding() { 0 } else if p.state.is_busy || p.state.calc is .Some(_) || p.state.is_finding() { 1 } else { 30 })
     if changed { p.runner.invalidate_all() }
     1
 }

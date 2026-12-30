@@ -1,0 +1,85 @@
+/// Looks for text in the cells as they show, a block of rows at a time.
+namespace sheets.core
+
+/// Where a cell is in its book, as one number that sorts by sheet, then row, then column.
+pub fn spot_key(sheet: u64, row: u64, column: u64) -> u64 { (sheet << 52) | (row << 20) | column }
+pub fn found_at(key: u64) -> (u64, u64, u64) { (key >> 52, (key >> 20) & 0xffffffff, key & 0xfffff) }
+
+/// It stops once it has this many.
+pub const MOST_FOUND: u64 = 1_000_000
+
+/// `hits` are in order. `texts` remembers which texts were looked at, 1 for no and 2 for yes, and `looks` says which formats can show what is wanted at all.
+pub struct Find { want: Vec<u8> = [], sheet: u64 = 0, end: u64 = 0, row: u64 = 0, pub hits: Vec<u64> = [], texts: Vec<u8> = [], looks: Vec<bool> = [], pub is_done: bool = true }
+
+/// `only` is the one sheet to look on. Capitals don't matter.
+pub fn Book.find(b: Book, want: str, only: Option<u64>) -> Find {
+    let own: Vec<u8> = [low(c) for c in std.bytes.of_str(want)]
+    let (from, end) = if only is .Some(i) { (i, std.num.min(i + 1, b.sheets.len())) } else { (0u64, b.sheets.len()) }
+    if own.is_empty() || from >= end { return Find {} }
+    let looks = [can_show(code, own) for code in b.looks]
+    Find { want: own, sheet: from, end, texts: Vec.filled(b.texts.len(), 0), looks, is_done: false }
+}
+
+/// False when a number in this format never has one of these characters. Dates can have the names of months and days.
+priv fn can_show(code: str, want: [u8]) -> bool {
+    if is_date_look(code) { return true }
+    let marks = "0123456789.,-+e :"
+    let own: Vec<u8> = [low(c) for c in std.bytes.of_str(if code == GENERAL { marks } else { "$marks$code" })]
+    for c in want { if !own.contains(c) { return false } }
+    true
+}
+
+priv fn holds(text: [u8], want: [u8]) -> bool {
+    let n = want.len()
+    if text.len() < n { return false }
+    for i in 0..text.len() - n + 1 {
+        if low(text[i]) != want[0] { continue }
+        let k: u64 = 1
+        while k < n && low(text[i + k]) == want[k] { k += 1 }
+        if k == n { return true }
+    }
+    false
+}
+
+/// A number is found by how it shows, such as `$1,200`, and by its value, `1200`.
+priv fn Find.takes(mut f: Find, b: Book, sheet: u64, row: u64, column: u64, kind: u8, value: f64) -> bool {
+    if kind == TEXT || kind == ERROR {
+        let id = value.to_u64()
+        if f.texts[id] == 0 { f.texts[id] = if holds(b.texts.raw(id), f.want) { 2 } else { 1 } }
+        return f.texts[id] == 2
+    }
+    let look = b.sheets[sheet].look(row, column)
+    if kind != BOOL && !f.looks[look] { return false }
+    if holds(std.bytes.of_str(b.exact(sheet, row, column)), f.want) { return true }
+    look != 0 && kind != BOOL && holds(std.bytes.of_str(b.face(sheet, row, column).whole()), f.want)
+}
+
+/// Goes on for about this many cells. False once everything has been looked at.
+pub fn Find.step(mut f: Find, b: Book, cells: u64) -> bool {
+    if f.is_done { return false }
+    let (sheet, wide) = (f.sheet, b.sheets[f.sheet].columns.len())
+    let to = std.num.min(f.row + std.num.max(cells / std.num.max(wide, 1), 1), b.sheets[sheet].rows)
+    let found: Vec<u64> = []
+    for j in 0..wide {
+        let kinds: [u8] = b.sheets[sheet].columns[j].kinds.view_of()
+        let values: [f64] = b.sheets[sheet].columns[j].values.view_of()
+        for i in f.row..std.num.min(to, kinds.len()) { if kinds[i] != EMPTY && f.takes(b, sheet, i, j, kinds[i], values[i]) { found.push(spot_key(sheet, i, j)) } }
+    }
+    found.sort()
+    f.hits.append_copy(found)
+    f.row = to
+    if to >= b.sheets[sheet].rows { f.sheet += 1; f.row = 0 }
+    if f.hits.len() >= MOST_FOUND { f.hits.truncate(MOST_FOUND); f.is_done = true }
+    if f.sheet >= f.end { f.is_done = true }
+    !f.is_done
+}
+
+/// How many hits come before a cell.
+pub fn Find.before(f: Find, key: u64) -> u64 {
+    let (from, to) = (0u64, f.hits.len())
+    while from < to { let middle = (from + to) / 2; if f.hits[middle] < key { from = middle + 1 } else { to = middle } }
+    from
+}
+pub fn Find.place(f: Find, key: u64) -> Option<u64> { let i = f.before(key); if i < f.hits.len() && f.hits[i] == key { .Some(i) } else { .None } }
+/// Whether every cell before this one has been looked at.
+pub fn Find.is_past(f: Find, key: u64) -> bool { f.is_done || spot_key(f.sheet, f.row, 0) > key }

@@ -8,6 +8,7 @@ pub fn cell_id() -> ui.Id { ui.Id.root().child("root").child("cells").child("pla
 pub fn State.follow_fields(mut s: State, scene: ui.Scene<Msg>) -> bool {
     let (bar, cell) = (slid(scene, field_id()), slid(scene, cell_id()))
     let bar_x = if scene.rect_of(field_id()) is .Some(at) { at.x } else { s.bar_x }
+    if scene.rect_of(grid_id()) is .Some(at) { s.seen = Point { w: at.w, h: at.h, ..s.seen } }
     let has_moved = s.follow_caret(scene)
     if bar == s.bar_slid && cell == s.cell_slid && bar_x == s.bar_x { return has_moved }
     s.bar_slid = bar
@@ -223,6 +224,9 @@ priv fn table(s: State, w: f32, h: f32) -> nako.ui.Paper<Msg> {
     }
     p.open(view)
     p.block(view, nako.ui.PAPER, 0.0)
+    // Under the words, and cut off where the headings are.
+    p.open(nako.ui.spot(SIDE_W, HEAD_H, w - SIDE_W, h - HEAD_H))
+    if s.finder.is_open { for i in s.top..last { for j in s.left..end { if s.finder.find.place(sheets.core.spot_key(s.sheet, i, j)) is .Some(_) { p.shade(g.spot(off, i - s.top + 1, j - s.left + 1), 0xfacc15, 0.35) } } } }
     p.grid(g, off, .None)
     p.open(nako.ui.spot(SIDE_W, 0.0, w - SIDE_W, HEAD_H))
     for j in s.left..end {
@@ -270,7 +274,7 @@ priv fn input(e: ui.InputEvent) -> ui.Reply<Msg> {
         .Cancel => .Send(.Lift),
         .Leave => .Send(.Drag(Point { x: -1.0, y: -1.0, ..at })),
         .Wheel { dx, dy, precise } => .Send(.Wheel { at, is_precise: precise, dx: if e.mods.shift { dy } else { dx }, dy: if e.mods.shift { 0.0 } else { dy } }),
-        .Key { key, .. } => if !quick && (key is .Char { .. } | .Space | .Escape) { .Pass } else { .Send(.Key { key, mods: e.mods, at }) },
+        .Key { key, .. } => if quick && (key is .Char { ch }) && (ch == 'f' || ch == 'F') { .Pass } else if !quick && (key is .Char { .. } | .Space | .Escape) { .Pass } else { .Send(.Key { key, mods: e.mods, at }) },
         .Text { text } => if text.is_empty() || text.byte(0) < 32 || quick { .Pass } else { .Send(.Type(text.clone())) },
         _ => .Pass,
     }
@@ -311,15 +315,19 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             button(mut v, t, "more", ".00", false, .Places(true), "More decimals")
             v.text_box("cell", slot_name(s.active), .Fixed(84.0), .Fixed(20.0), v.style(ui.Style { color: ink(t, nako.ui.GREY), font: ui.Font.aligned(13.0, 0, .Right) }))
             formula_field(mut v, "formula", s, .Fill, 30.0, 14.0, ui.Style { bg: ink(t, nako.ui.FILL), radius: 8.0 }, true)
+            step_button(mut v, t, "find", "Find", "m21 21-4.3-4.3M19 11a8 8 0 1 1-16 0a8 8 0 0 1 16 0", true, .Find(false))
             button(mut v, t, "theme", if s.is_dark { "Light mode" } else { "Dark mode" }, false, .Theme)
         }
-        let tall = std.f32.max(h - 48.0 - 40.0, 60.0)
+        let tall = std.f32.max(h - 48.0 - 40.0 - (if s.finder.is_open { FIND_H } else { 0.0 }), 60.0)
+        let list = s.found_width(w)
+        let wide = w - list
         v.stack("cells", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
-            v.stack("grid", ui.Box { w: .Fill, h: .Fixed(tall) }) { mut v =>
-                if s.is_gone() { working(s, mut v) } else { table(s, w, tall).show(mut v, { (_key: str, _text: str) -> Msg => Msg.Focus }) }
+            v.stack("grid", ui.Box { w: .Fixed(wide), h: .Fixed(tall) }) { mut v =>
+                if s.is_gone() { working(s, mut v) } else { table(s, wide, tall).show(mut v, { (_key: str, _text: str) -> Msg => Msg.Focus }) }
             }
             v.on_input { move e => input(e) }
             if s.is_busy { return }
+            if list > 0.0 { found_list(s, mut v, wide, list, tall) }
             if s.has_looks {
                 let x: f32 = 10.0
                 for label in ["Open", "Save", "Save as CSV", "Fill down"] { x += s.text.width(label, nako.ui.MEDIUM, 13.0) + 30.0 }
@@ -327,15 +335,16 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 return
             }
             if s.draft is .None { return }
-            if s.cell_spot(w, tall) is .Some(at) {
+            if s.cell_spot(wide, tall) is .Some(at) {
                 let need = v.measure_text(s.field.value, ui.Font.sized(13.0, 0)) + 24.0
-                let wide = std.f32.max(at.w, std.f32.min(need, w - at.x - BAR_W))
+                let room = std.f32.max(at.w, std.f32.min(need, wide - at.x - BAR_W))
                 v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
-                    formula_field(mut v, "cell", s, .Fixed(wide), ROW_H, 13.0, ui.Style { bg: ink(t, nako.ui.PAPER), border: ink(t, nako.ui.ACCENT), border_w: 2.0 }, false)
+                    formula_field(mut v, "cell", s, .Fixed(room), ROW_H, 13.0, ui.Style { bg: ink(t, nako.ui.PAPER), border: ink(t, nako.ui.ACCENT), border_w: 2.0 }, false)
                 }
             }
-            hint_list(s, mut v, w, tall)
+            hint_list(s, mut v, wide, tall)
         }
+        if s.finder.is_open { find_bar(s, mut v) }
         v.row("foot", ui.Box { h: .Fixed(40.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             nako.ui.strip(mut v, "sheets", ui.Box { w: .Fill, h: .Fixed(40.0), align: .Center, gap: 4.0 }) { mut v =>
                 if s.model.book.sheets.len() > 1 { for i in 0..s.model.book.sheets.len() { button(mut v, t, "sheet $i", s.model.book.sheets[i].name, i == s.sheet, .Sheet(i)) } }
@@ -346,5 +355,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         // An ordinary wheel only goes up and down.
         v.on_input { move e => if e.kind is .Wheel { dx, dy, .. } && std.f32.abs(dy) >= std.f32.abs(dx) { .Send(.Slide(dy)) } else { .Pass } }
+        for (ch, is_all) in [(102u32, false), (102u32, true), (70u32, true)] { v.key(.Char { ch }, ui.Mods { cmd: true, shift: is_all }, .Find(is_all)) }
+        if s.finder.is_open { v.key(.Escape, ui.Mods {}, .FindClose) }
     }
 }

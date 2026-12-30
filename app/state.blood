@@ -43,6 +43,16 @@ pub enum Msg {
     Places(bool)
     Undo
     Redo
+    /// Opens the find bar, for this sheet or for all of them.
+    Find(bool)
+    FindTyped(ui.FieldChange)
+    /// Goes to the next result, or the one before.
+    FindNext(bool)
+    FindGo(u64)
+    /// Scrolls the list of results.
+    FindRoll(f32)
+    FindClose
+    FocusFind
 }
 
 pub enum Edit { Set { row: u64, column: u64, text: str }, Fill { row: u64, last: u64, left: u64, right: u64 }, Clear(sheets.core.Place), Paste { at: sheets.core.Place, rows: Vec<Vec<str>>, from: Option<Slot> } }
@@ -133,6 +143,7 @@ pub struct State {
     pub clip: Option<Clip> = .None
     pub wants_paste: bool = false
     pub slide: f32 = 0.0
+    pub finder: Finder = Finder {}
     pub text: ui.TextSizes = ui.TextSizes {}
 }
 
@@ -205,7 +216,7 @@ priv fn State.look_at(mut s: State, i: u64) {
 }
 
 /// Keeps the fields on the draft, or on what the active cell holds.
-priv fn State.settle(mut s: State) {
+fn State.settle(mut s: State) {
     if s.is_busy { return }
     let text = if s.draft is .Some(own) { own.clone() } else { s.model.text(s.sheet, s.active.row, s.active.column) }
     if s.field.value != ui.field_single_line(text) { s.field.set(text) }
@@ -262,6 +273,7 @@ pub fn State.look_now(s: State) -> str { if s.is_gone() || s.sheet >= s.model.bo
 /// Formats what is selected. A whole column stays formatted below its data too.
 priv fn State.give_look(mut s: State, code: str) {
     let b = s.block()
+    s.finder.is_stale = true
     let look = s.model.book.look_of(code)
     let bottom = if b.top == 0 && b.bottom > 0 && b.bottom + 1 >= s.rows() { std.u64.MAX } else { b.bottom }
     s.remember(sheets.core.Place { bottom, ..b }, false)
@@ -367,6 +379,7 @@ priv fn State.pause(mut s: State) -> Vec<sheets.core.Place> {
 priv fn State.follow(mut s: State, move places: Vec<sheets.core.Place>) {
     s.calc = .Some(sheets.core.Refresh { places })
     s.turns = 0
+    s.finder.is_stale = true
     let all: u64 = 0
     for one in s.model.book.sheets { all += one.rows }
     if all < MANY { while s.step(100_000) {} }
@@ -496,7 +509,7 @@ pub fn State.across(s: State) -> f32 { s.before(s.left) + s.part_x }
 pub fn State.most_across(s: State, w: f32) -> f32 { std.f32.max(0.0, s.before(s.column_room()) - (w - SIDE_W - BAR_W)) }
 
 /// Scrolls to a place, in whole points so that lines and letters stay sharp.
-priv fn State.go_down(mut s: State, to: f64, h: f32) {
+fn State.go_down(mut s: State, to: f64, h: f32) {
     let y = std.f64.round(std.f64.max(0.0, std.f64.min(to, s.most_down(h))))
     s.top = (y / ROW_H.to_f64()).to_u64()
     s.part = (y - s.top.to_f64() * ROW_H.to_f64()).to_f32()
@@ -526,7 +539,7 @@ priv fn part_of(all: f32, share: f32) -> f32 {
 }
 
 /// Scrolls until a cell shows.
-priv fn State.reveal(mut s: State, to: Slot, at: Point) {
+fn State.reveal(mut s: State, to: Slot, at: Point) {
     s.glide = nako.ui.Offset {}
     let (y, tall) = (to.row.to_f64() * ROW_H.to_f64(), std.f32.max(at.h - HEAD_H - BAR_W, ROW_H).to_f64())
     if y < s.down() { s.go_down(y, at.h) } else if y + ROW_H.to_f64() > s.down() + tall { s.go_down(y + ROW_H.to_f64() - tall, at.h) }
@@ -895,12 +908,20 @@ pub fn State.on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) {
         },
         .Undo => if s.apply() && !s.is_busy { s.go_back(false); cmds.focus(grid_id()) },
         .Redo => if s.apply() && !s.is_busy { s.go_back(true); cmds.focus(grid_id()) },
+        // The field is only there from the next draw.
+        .Find(is_all) => if s.apply() { s.open_find(is_all); cmds.after(std.time.millis(20), .FocusFind) } else { cmds.focus(s.edit_id()) },
+        .FocusFind => cmds.focus(find_id()),
+        .FindTyped(change) => if s.finder.field.apply_change(change) is .Changed { s.type_find() },
+        .FindNext(is_back) => if s.apply() { s.find_next(is_back); cmds.focus(find_id()) },
+        .FindGo(i) => if s.apply() { s.go_to_found(i); cmds.focus(grid_id()) },
+        .FindRoll(by) => s.roll_found(by),
+        .FindClose => { s.finder.is_open = false; cmds.focus(grid_id()) },
     }
     s.settle()
 }
 
 /// Another book takes this one's place.
-pub fn State.forget(mut s: State) { s.calc = .None; s.saves_next = false; s.undos = []; s.redos = []; s.sized = Map.new() }
+pub fn State.forget(mut s: State) { s.calc = .None; s.saves_next = false; s.undos = []; s.redos = []; s.sized = Map.new(); s.finder.is_stale = true }
 
 pub fn State.hear(mut s: State, move news: News) {
     if news is .Went { doing, share } { s.doing = doing.clone(); s.share = .Some(share); return }
